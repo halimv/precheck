@@ -68,6 +68,15 @@ def _capacity(name: str, geometric: float) -> float:
     return round(min(geometric, nominal), 1)
 
 
+def _pipettable(container: Any) -> bool:
+    """Whether PyLabRobot can pipette into it: its STAR model places a tip from the cavity's bottom, which needs the
+    container's floor thickness (`material_z_thickness`); without it every aspirate and dispense fails."""
+    try:
+        return container.material_z_thickness is not None
+    except NotImplementedError:
+        return False
+
+
 def _entry(name: str, kind: str, resource: Any, **extra: Any) -> Dict[str, Any]:
     return {"venus_type": name, "venus_file": None, "category": extra.pop("category", ""), "kind": kind,
             "description": extra.pop("description", ""), "barcode": "", "part_number": None, "checked": True,
@@ -100,15 +109,15 @@ def _catalog() -> Tuple[Dict[str, Any], ...]:
             tip = r.get_item("A1").get_tip()
             entries.append(_entry(name, "tip_rack", r, tip_volume_ul=nominal_tip_ul(name, tip.maximal_volume),
                                   filter=bool(tip.has_filter), description="PyLabRobot Hamilton tip rack"))
-        elif isinstance(r, Plate) and r.num_items == 96 and "lid" not in name.lower():
+        elif isinstance(r, Plate) and r.num_items == 96 and "lid" not in name.lower() and _pipettable(r.get_item("A1")):
             entries.append(_entry(name, "plate", r, capacity_ul=_capacity(name, r.get_item("A1").max_volume), rows=8,
                                   columns=12, description="PyLabRobot 96-well plate"))
-        elif isinstance(r, Trough):
+        elif isinstance(r, Trough) and _pipettable(r):
             entries.append(_entry(name, "reservoir", r, capacity_ul=_capacity(name, r.max_volume), rows=1, columns=1,
                                   channels_at_once=max(1, min(8, int(r.get_size_y() // 9))),
                                   description="PyLabRobot trough"))
     for name, r in made:  # a tube, on the tube carrier whose sites fit it best
-        if not isinstance(r, Tube):
+        if not isinstance(r, Tube) or not _pipettable(r):
             continue
         best: Optional[Tuple[float, Dict[str, Any]]] = None
         for c in tube_carriers:

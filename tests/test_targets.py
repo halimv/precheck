@@ -75,6 +75,18 @@ def test_precheck_alone_keeps_everything_below_the_channels_travel_height():
         assert res[lid].get_location_wrt(deck, z="top").z <= deck.safe_deck_height, lid
 
 
+def test_precheck_alone_offers_only_labware_pyLabRobot_can_pipette_into():
+    """PyLabRobot's STAR model places a tip from a cavity's floor: labware with no floor thickness cannot be pipetted
+    in the simulator, so it is not offered (a draft that chose it could never pass)."""
+    import pylabrobot.resources as plr
+    names = {e["venus_type"] for e in plr_catalog.catalog()}
+    assert "Qiagen_Plate_96_Well" not in names and "DeepWell_96_Well" not in names
+    for e in plr_catalog.catalog():
+        if e["kind"] in ("plate", "reservoir", "tube_rack"):
+            r = getattr(plr, e["factory"])(name="x")
+            assert plr_catalog._pipettable(r.get_item("A1") if e["kind"] == "plate" else r), e["venus_type"]
+
+
 def test_ahc_mode_sends_a_tube_need_back_saying_why():
     base = plr_catalog.starting_deck(INSTRUMENT_DECK, "ahc")
     resolution = deck_builder.resolve({"tips": TIPS, "culture": {"kind": "tube", "min_capacity_ul": 5000},
