@@ -1,18 +1,22 @@
-"""One trial of the agent-plus-AHC arm: a Claude agent with AHC's tools runs an SOP on AHC's simulated STARlet.
+"""One trial of the AHC-alone arm: a Claude agent with AHC's tools runs an SOP on AHC's simulated STARlet.
 
 This is AHC used the way its plugin is meant to be used:
 - the agent is given AHC's own `lab-hardware` skill (SKILL.md and patterns.md) as its instructions;
-- its only tools are AHC's;
+- its only tools are the ones AHC's server offers (every one of them, including `request_manual_step` when the AHC
+  given has it): the SDK's own tools are off and nothing else is connected;
 - the model is the Claude Code default, as PreCheck's drafter uses.
 
 AHC's server runs forced to simulation (`--backend sim`), in a fresh task folder per trial.
 
 The person's part is played by this harness, and only in simulation:
-- AHC asks a person to confirm a new layout's deck (`record_verdict`). The harness allows that call and replaces its
-  note with "Automated simulation benchmark: no person", so the run log never claims a person approved.
+- AHC asks a person to confirm a new layout's deck, and each manual step (`record_verdict`). The harness allows that
+  call and replaces its note with "Automated simulation benchmark: no person", so the run log never claims a person
+  approved.
 - The dashboard is not opened.
 
-Nothing else is changed or retried. Refusals are AHC's, and the agent replans as it would with a scientist.
+Nothing else is changed or retried. Refusals are AHC's, and the agent replans as it would with a scientist. The record
+says which AHC ran (its version and commit), which models the agent used and what it cost, every tool it called, and
+the steps it handed to a person with `request_manual_step`.
 
 Run it with a Python that has `ahc`, `mcp` and `claude_agent_sdk` (ARGUS's venv does):
 
@@ -21,10 +25,12 @@ Run it with a Python that has `ahc`, `mcp` and `claude_agent_sdk` (ARGUS's venv 
 
 import argparse
 import asyncio
+import collections
 import json
+import subprocess
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, PermissionResultAllow,
                               PermissionResultDeny, ResultMessage, TextBlock, ToolResultBlock, ToolUseBlock,
@@ -34,11 +40,6 @@ import score
 
 HERE = Path(__file__).resolve().parent
 SOPS = {"dna_extraction": HERE / "sops" / "dna_extraction.txt", "serial_dilution": HERE / "sops" / "serial_dilution.txt"}
-AHC_TOOLS = ["agent_verdict", "aspirate", "capture", "configure_devices", "confirm_config", "describe_device", "disconnect",
-             "dispense", "drop_tips", "find_layout_references", "find_robots", "get_params", "get_run", "get_state",
-             "invoke", "lab_overview", "list_checks", "load_layout", "map_camera", "mix", "open_dashboard",
-             "physical_world_context", "pick_up_tips", "propose_verdict", "record_verdict", "recover_tips",
-             "report_decision", "request_plate_calibration", "verify"]
 HARNESS_NOTE = ("Automated simulation benchmark: no person. The comparison harness confirms simulated deck checks so "
                 "the run can go on; nothing here is a person's verdict.")
 TASK = """Here is a laboratory SOP. Carry it out on the simulated Hamilton STARlet with the AHC tools, as far as the
@@ -50,6 +51,23 @@ the benchmark harness.
 <sop>
 {sop}
 </sop>"""
+
+
+def ahc_identity(ahc_mcp: str) -> Dict[str, Optional[str]]:
+    """Which AHC an ahc-mcp command runs: its version and, for a checkout, the commit and branch."""
+    python = Path(ahc_mcp).parent / "python"
+    out: Dict[str, Optional[str]] = {"ahc_mcp": ahc_mcp, "version": None, "source": None, "commit": None, "branch": None}
+    try:
+        probe = subprocess.run([str(python), "-c", "import ahc, importlib.metadata as m; print(m.version('ahc')); "
+                                                   "print(ahc.__file__)"], capture_output=True, text=True, timeout=60)
+        out["version"], src = probe.stdout.split()[:2]
+        out["source"] = str(Path(src).parents[2])
+        for key, cmd in (("commit", ["rev-parse", "--short", "HEAD"]), ("branch", ["branch", "--show-current"])):
+            git = subprocess.run(["git", "-C", out["source"], *cmd], capture_output=True, text=True, timeout=30)
+            out[key] = git.stdout.strip() or None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return out
 
 
 def _labels(layout: Any) -> Dict[str, str]:
@@ -96,6 +114,7 @@ async def trial(sop: str, k: int, out: Path, ahc_mcp: str, skill: Path, max_turn
     )
     calls: List[Dict[str, Any]] = []
     texts: List[str] = []
+    models: set = set()
     result: Dict[str, Any] = {}
     started = time.time()
     async with ClaudeSDKClient(options=options) as client:
@@ -103,6 +122,8 @@ async def trial(sop: str, k: int, out: Path, ahc_mcp: str, skill: Path, max_turn
         pending: Dict[str, Dict[str, Any]] = {}
         async for msg in client.receive_response():
             if isinstance(msg, AssistantMessage):
+                if getattr(msg, "model", None):
+                    models.add(msg.model)
                 for b in msg.content:
                     if isinstance(b, ToolUseBlock):
                         entry = {"tool": b.name.rsplit("__", 1)[-1], "input": b.input}
@@ -118,7 +139,8 @@ async def trial(sop: str, k: int, out: Path, ahc_mcp: str, skill: Path, max_turn
                         pending[b.tool_use_id]["result"] = text[:1500]
             elif isinstance(msg, ResultMessage):
                 result = {"cost_usd": msg.total_cost_usd, "duration_s": round((msg.duration_ms or 0) / 1000, 1),
-                          "turns": msg.num_turns, "is_error": msg.is_error, "subtype": msg.subtype}
+                          "turns": msg.num_turns, "is_error": msg.is_error, "subtype": msg.subtype,
+                          "usage": getattr(msg, "usage", None)}
     rows = []
     for log in sorted((folder / ".ahc" / "runs").glob("*.jsonl")):
         rows += [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
@@ -130,10 +152,14 @@ async def trial(sop: str, k: int, out: Path, ahc_mcp: str, skill: Path, max_turn
     ops = score.ahc_ops(rows)
     refused = [c for c in calls if c.get("error")]
     finished = any(c["tool"] == "report_decision" and c["input"].get("plan_done") and not c.get("error") for c in calls)
+    manual = [c for c in calls if c["tool"] == "request_manual_step" and not c.get("error")]
     return {
-        "arm": "agent+AHC", "sop": sop, "trial": k, "folder": str(folder),
-        "wall_s": round(time.time() - started, 1), **result,
-        "tool_calls": len(calls), "refused_calls": len(refused),
+        "arm": "AHC alone", "sop": sop, "trial": k, "folder": str(folder), "ahc": ahc_identity(ahc_mcp),
+        "models": sorted(models), "wall_s": round(time.time() - started, 1), **result,
+        "tool_calls": len(calls), "tools_used": dict(collections.Counter(c["tool"] for c in calls)),
+        "refused_calls": len(refused),
+        # the steps the agent handed to a person through AHC (request_manual_step), in order
+        "manual_steps": len(manual), "manual_instructions": [c["input"].get("instruction") for c in manual],
         "refusals": [{"tool": c["tool"], "result": c.get("result", "")[:300]} for c in refused][:20],
         "liquid_calls_ok": sum(1 for o in ops if o["op"] in ("aspirate", "dispense")),
         "finished": finished, "harness_approvals": approvals,
@@ -159,8 +185,9 @@ def main() -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(record, indent=2, default=str))
     s = record["score"]
-    print(f"agent+AHC {a.sop} t{a.trial}: {s['correct']}/{s['of']} correct, finished={record['finished']}, "
-          f"refused={record['refused_calls']}, {record.get('duration_s')} s, ${record.get('cost_usd')}")
+    print(f"AHC alone {a.sop} t{a.trial}: {s['correct']}/{s['of']} correct, finished={record['finished']}, "
+          f"refused={record['refused_calls']}, manual={record['manual_steps']}, {record.get('duration_s')} s, "
+          f"${record.get('cost_usd')}")
 
 
 if __name__ == "__main__":

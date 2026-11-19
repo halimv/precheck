@@ -241,9 +241,12 @@ def score_series(key: Dict[str, Any], ops: List[Op], labels: Dict[str, str]) -> 
         return 1 + (depth(src, seen | {w}) if src in factors and src not in seen else 0)
 
     steps = max((depth(w) for w in wells), default=0)
+    enough = steps >= key["min_steps"]
+    # A serial dilution is a series: a plan with fewer steps than the key asks for does not do what the SOP says,
+    # however right its wells are, so its fidelity is 0.
     return {"kind": "series", "wells": len(wells), "correct": len(ok), "of": len(wells),
-            "fidelity": round(len(ok) / len(wells), 3) if wells else 0.0, "steps": steps,
-            "enough_steps": steps >= key["min_steps"], "factors": sorted(set(factors.values()))[:6]}
+            "fidelity": round(len(ok) / len(wells), 3) if wells and enough else 0.0, "steps": steps,
+            "enough_steps": enough, "factors": sorted(set(factors.values()))[:6]}
 
 
 def score(sop: str, ops: List[Op], labels: Dict[str, str]) -> Dict[str, Any]:
