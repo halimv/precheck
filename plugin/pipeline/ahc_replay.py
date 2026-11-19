@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 ROWS = "ABCDEFGH"
+MAX_PLAN = 40  # AHC's report_decision takes a plan of 1 to 40 steps
 DEVICE = "starlet.pip"
 NO_PERSON = ("Automated simulation replay of a PreCheck protocol: no person. Recorded so the run can go on; nothing "
              "here is a person's verdict.")
@@ -89,7 +90,9 @@ def expected_volumes(protocol: Dict[str, Any], kinds: Dict[str, str]) -> Dict[st
     from collections import defaultdict
     vol: Dict[str, float] = defaultdict(float)
     for key, v in (protocol.get("initial_volumes_ul") or {}).items():
-        if ":" in key:
+        if ":" not in key:  # a trough or tube: its own volume
+            vol[key] = float(v)
+        else:
             lid, _, spec = key.partition(":")
             parts = spec.split(":")
             if len(parts) == 2 and parts[0][:1] in ROWS:
@@ -107,6 +110,10 @@ def expected_volumes(protocol: Dict[str, Any], kinds: Dict[str, str]) -> Dict[st
                 well = f"{lid}:{ROWS[ch]}{s['column']}"
                 vol[well] += float(s["volume_ul"]) * (1 if action == "dispense" else -1)
                 touched.add(well)
+        elif action in ("aspirate", "dispense") and kinds.get(lid) == "container":
+            vol[lid] += float(s["volume_ul"]) * len(s.get("channels", [0])) * (1 if action == "dispense" else -1)
+            if action == "dispense":  # what is dispensed into is checked; a source only drawn from is not
+                touched.add(lid)
         elif action == "manual":
             for e in s.get("empties") or []:
                 for ch in e.get("channels", list(range(8))):
@@ -146,10 +153,15 @@ async def replay(protocol_path: Path, task: Path, ahc_mcp: str, layout_path: Opt
     kinds = _kinds(layout)
     calls = calls_for(protocol, kinds)
     expected = expected_volumes(protocol, kinds)
+    # AHC takes a plan of at most 40 steps: the IR's steps go in groups, one plan step per group
+    steps = protocol["steps"]
+    size = -(-len(steps) // (MAX_PLAN - 3))
+    groups = [steps[i:i + size] for i in range(0, len(steps), size)]
+    plan_step_of = {s["step"]: 3 + g for g, group in enumerate(groups) for s in group}
     plan = (["Load PreCheck's deck as its AHC layout", "Check the deck matches the layout"]
-            + [f"IR step {s['step']}: {s.get('description') or s['action']}" for s in protocol["steps"]]
+            + [(f"IR step {g[0]['step']}" if len(g) == 1 else f"IR steps {g[0]['step']}-{g[-1]['step']}")
+               + f": {g[0].get('description') or g[0]['action']}" for g in groups]
             + ["Check the final volumes against the ones PreCheck's protocol leaves"])
-    first = 3  # plan step of IR step 1
     record: Dict[str, Any] = {"protocol": str(protocol_path), "layout": str(layout_path), "task": str(task),
                               "ahc_mcp": ahc_mcp, "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "calls": [],
                               "refused": None, "manual_steps": 0, "finished": False}
@@ -189,12 +201,12 @@ async def replay(protocol_path: Path, task: Path, ahc_mcp: str, layout_path: Opt
                 for ir_step, tool, args in calls:
                     if pace_s:  # so a person watching AHC's dashboard can follow it
                         await asyncio.sleep(pace_s)
-                    answer = await call(tool, {**args, "plan_step": first + ir_step - 1}, ir_step)
+                    answer = await call(tool, {**args, "plan_step": plan_step_of[ir_step]}, ir_step)
                     if tool == "request_manual_step":
                         record["manual_steps"] += 1
                         await confirm(answer, f"manual step (IR step {ir_step})")
                 if expected:
-                    check = await call("verify", {"check": "volumes_match", "plan_step": first + len(protocol["steps"]),
+                    check = await call("verify", {"check": "volumes_match", "plan_step": len(plan),
                                                   "expected": expected, "tolerance_ul": 0.5})
                     record["volumes_match"] = {"verdict": check.get("verdict"), "wells": len(expected)}
                 await call("report_decision", {"decision": "Replay finished", "plan_done": True})

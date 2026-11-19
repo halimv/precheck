@@ -241,3 +241,21 @@ def test_each_repair_model_says_what_it_cost(tmp_path):
         sh.make_backend = original
     asked = len(tiers[0]["rounds"]) - 1
     assert asked >= 1 and tiers[0]["cost_usd"] == pytest.approx(0.125 * asked)
+
+
+def test_the_ahc_replay_checks_trough_volumes_and_maps_every_step():
+    from pipeline import ahc_replay
+    protocol = {"initial_volumes_ul": {"diluent": 20000},
+                "steps": [{"step": 1, "action": "tips_on", "labware": "tips", "column": 1, "channels": [0]},
+                          {"step": 2, "action": "aspirate", "labware": "diluent", "volume_ul": 1000, "channels": [0]},
+                          {"step": 3, "action": "dispense", "labware": "tube_1", "volume_ul": 1000, "channels": [0]},
+                          {"step": 4, "action": "tips_off", "labware": "waste", "channels": [0]},
+                          {"step": 5, "action": "manual", "labware": "tube_1", "instruction": "Vortex tube_1",
+                           "duration_min": 1}]}
+    kinds = {"tips": "tip_rack", "diluent": "container", "tube_1": "container"}
+    assert ahc_replay.expected_volumes(protocol, kinds) == {"tube_1": 1000.0}
+    calls = ahc_replay.calls_for(protocol, kinds)
+    assert [c[1] for c in calls] == ["pick_up_tips", "aspirate", "dispense", "drop_tips", "request_manual_step"]
+    assert calls[0][2]["tips"] == ["tips:A1"] and calls[2][2]["targets"] == ["tube_1"]
+    with pytest.raises(ahc_replay.NotForAHC):
+        ahc_replay.calls_for({"steps": [{"step": 1, "action": "shake", "labware": "p"}]}, {"p": "plate"})
