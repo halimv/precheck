@@ -123,6 +123,14 @@ def expected_volumes(protocol: Dict[str, Any], kinds: Dict[str, str]) -> Dict[st
     return {w: round(max(vol[w], 0.0), 3) for w in sorted(touched)}
 
 
+def layout_name(stem: str) -> str:
+    """A name AHC saves a layout under: letters, digits, '_', '.', '-', at most 64 characters. A longer protocol name
+    keeps its start and its end (the date and the version, which tell versions apart)."""
+    import re
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", stem).lstrip("_.-") or "precheck"
+    return name if len(name) <= 64 else f"{name[:36]}-{name[-27:]}"
+
+
 def _kinds(layout: Dict[str, Any]) -> Dict[str, str]:
     """Each layout labware's kind, from its AHC type."""
     out = {}
@@ -195,7 +203,7 @@ async def replay(protocol_path: Path, task: Path, ahc_mcp: str, layout_path: Opt
                 await call("confirm_config", {"summary": configured["config"]["confirm_summary"]})
                 await call("report_decision", {"decision": f"Replay PreCheck's protocol {protocol_path.name} in "
                                                            "simulation, step by step", "plan": plan, "layout": layout})
-                await call("load_layout", {"plan_step": 1, "layout": layout, "name": protocol_path.stem})
+                await call("load_layout", {"plan_step": 1, "layout": layout, "name": layout_name(protocol_path.stem)})
                 await confirm(await call("verify", {"check": "deck_matches_layout", "plan_step": 2}), "deck_matches_layout")
                 log(f"[ahc] deck loaded and checked; {len(calls)} steps to replay")
                 for ir_step, tool, args in calls:
