@@ -18,12 +18,14 @@
       <form id="run-form" class="panel">
         <div class="field">
           <span>Where it runs
-            <button type="button" class="info" data-tip="PreCheck alone checks the protocol on PyLabRobot's STAR model with any labware PyLabRobot has a model of, on an empty deck: no lab needed. PreCheck + AHC builds it from your lab's own labware on the deck that is on your STARlet, so AHC can run it there." aria-label="PreCheck alone checks the protocol on PyLabRobot's STAR model with any labware PyLabRobot has a model of, on an empty deck: no lab needed. PreCheck + AHC builds it from your lab's own labware on the deck that is on your STARlet, so AHC can run it there.">i</button></span>
+            <button type="button" class="info" data-tip="PreCheck alone checks the protocol on PyLabRobot's STAR model with any labware and device PyLabRobot simulates, on an empty deck: not limited by AHC. AHC mode uses only the labware AHC's STARlet accepts, and writes a protocol only when AHC would load its deck. Lab labware builds it from your lab's VENUS library on the deck that is on your STARlet." aria-label="PreCheck alone checks the protocol on PyLabRobot's STAR model with any labware and device PyLabRobot simulates, on an empty deck: not limited by AHC. AHC mode uses only the labware AHC's STARlet accepts, and writes a protocol only when AHC would load its deck. Lab labware builds it from your lab's VENUS library on the deck that is on your STARlet.">i</button></span>
           <div class="target-choice" role="radiogroup">
-            <label><input type="radio" name="target" value="plr"> <b>PreCheck alone</b>
-              <small>Any labware and carrier PyLabRobot has a model of, on an empty STAR deck. Try a protocol out.</small></label>
-            <label><input type="radio" name="target" value="lab" checked> <b>PreCheck + AHC</b>
-              <small>Your lab's labware (VENUS library) on the deck on your STARlet, ready for AHC to run.</small></label>
+            <label><input type="radio" name="target" value="plr" checked> <b>PreCheck alone</b>
+              <small>Any labware PyLabRobot has a model of, and its heater-shaker, on an empty STAR deck. Not limited by AHC; move it to AHC when you are ready.</small></label>
+            <label><input type="radio" name="target" value="ahc"> <b>AHC mode</b>
+              <small>Only the labware AHC's STARlet accepts, no devices. Written only when AHC would load the deck.</small></label>
+            <label><input type="radio" name="target" value="lab"> <b>Lab labware</b>
+              <small>Your lab's labware (VENUS library) on the deck on your STARlet.</small></label>
           </div>
         </div>
         <div class="field">

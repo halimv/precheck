@@ -20,6 +20,11 @@ The result is a deck config whose labware IDs are the IR names (everything else 
 ID), and a mapping from each IR name to what was chosen: the VENUS type and file, the barcode mask VENUS expects on
 the labware and on its carrier (`Barcode.Value`, `*` for any character), the part number, the carrier, its rails and
 the position, and what the operator has to do (nothing, place the labware, or add the carrier too).
+
+The other targets (pipeline/plr_catalog.py) start from an empty STAR deck and use the same steps 2 and 3 with
+another catalog: PyLabRobot's ("plr"), or only what AHC accepts ("ahc", on AHC's tracks). On both, never a carrier
+site whose labware would stand above the height the channels travel at. With "plr", a plate need with
+`"on": "heater_shaker"` goes on a Hamilton Heater Shaker, a module of an MFX_CAR_L4_SHAKER added on free rails.
 """
 
 import functools
@@ -185,23 +190,34 @@ def _catalog(root: str) -> Tuple[Dict[str, Any], ...]:
 def catalog(root: Path = ROOT, source: str = "venus") -> List[Dict[str, Any]]:
     """Every ML_STAR carrier, tip rack, 96-well plate, single-container reservoir and sample-tube rack in VENUS's
     library that a deck can be built from; with `source="plr"`, PyLabRobot's own catalog instead
-    (pipeline/plr_catalog.py: precheck alone, no lab)."""
+    (pipeline/plr_catalog.py: precheck alone, no lab); with `source="ahc"`, only what AHC's STARlet accepts."""
     if source == "plr":
         from pipeline import plr_catalog
         return plr_catalog.catalog()
+    if source == "ahc":
+        from pipeline import plr_catalog
+        return plr_catalog.ahc_catalog()
     return list(_catalog(str(root)))
 
 
 # --- matching needs ---
 
-def need_errors(needs: Any) -> List[str]:
-    """Problems with the IR's `labware` section itself."""
+def need_errors(needs: Any, devices: Tuple[str, ...] = ()) -> List[str]:
+    """Problems with the IR's `labware` section itself. `devices` are the devices this target offers (a plate need
+    may say `"on": "heater_shaker"` only where there is one)."""
     if not isinstance(needs, dict) or not needs:
         return ["'labware' must be an object naming every labware the steps use"]
     errors = []
     for name, need in needs.items():
         if not isinstance(need, dict) or need.get("kind") not in NEED_KINDS:
             errors.append(f"labware '{name}' needs a kind, one of {', '.join(NEED_KINDS)}")
+        elif need.get("on") is not None:
+            if need["kind"] != "plate":
+                errors.append(f"labware '{name}': only a plate can sit on a device")
+            elif need["on"] not in devices:
+                errors.append(f"labware '{name}': there is no '{need['on']}' on this deck"
+                              + (f" (devices: {', '.join(devices)})" if devices else
+                                 " (this target has no devices: make what it does a manual step)"))
     return errors
 
 
@@ -256,9 +272,13 @@ class _Deck:
 
     def __init__(self, base: Dict[str, Any], entries: List[Dict[str, Any]], rails: int):
         self.base, self.rails = base, rails
+        self.source = base.get("catalog", "venus")
+        tracks = base.get("tracks") or {}  # AHC mode: the tracks AHC accepts a carrier on
+        self.first_rail, self.last_rail = int(tracks.get("min", 1)), min(int(tracks.get("max", rails)), rails)
         self.by_type = {e["venus_type"].lower(): e for e in entries}
         self.carriers: List[Dict[str, Any]] = [dict(c) for c in base["carriers"]]
         self.labware: Dict[str, Dict[str, Any]] = {lid: dict(s) for lid, s in base["labware"].items()}
+        self.machines: Dict[str, Dict[str, Any]] = {mid: dict(m) for mid, m in base.get("machines", {}).items()}
         self.taken: Dict[str, str] = {}  # .lay labware ID -> IR name using it
         self.added_carriers: set = set()
 
@@ -269,15 +289,24 @@ class _Deck:
         spans = []
         for c in self.carriers:
             e = self.entry(c)
-            spans.append((c["rails"], c["rails"] + (e["tracks"] if e else _tracks_of(c)) - 1))
+            spans.append((c["rails"], c["rails"] + (c.get("tracks") or (e["tracks"] if e else _tracks_of(c))) - 1))
         return spans
 
     def free_rails(self, tracks: int) -> Optional[int]:
         spans = self.used_rails()
-        for start in range(1, self.rails - tracks + 2):
+        for start in range(self.first_rail, self.last_rail - tracks + 2):
             if all(start + tracks - 1 < lo or start > hi for lo, hi in spans):
                 return start
         return None
+
+    def site_ok(self, carrier: Dict[str, Any], slot: int, entry: Dict[str, Any]) -> bool:
+        """On an empty STAR deck (PreCheck alone, AHC mode), never labware that would stand above the height the
+        channels travel at: the STAR would hit it (PyLabRobot only warns), and AHC refuses it. The lab target keeps
+        what the lab's own deck and library say."""
+        if self.source not in ("plr", "ahc"):
+            return True
+        from pipeline import plr_catalog
+        return not plr_catalog.too_tall(carrier, slot, entry)
 
     def free_sites(self, carrier: Dict[str, Any]) -> List[Tuple[int, Dict[str, Any]]]:
         """(PLR site, VENUS site) of a carrier's empty sites, rear-most first."""
@@ -382,9 +411,18 @@ def resolve(needs: Dict[str, Dict[str, Any]], base_deck: Dict[str, Any], root: P
         candidates = sorted((e for e in entries if fits(need, e)), key=_rank)
         if not candidates:
             unresolved[ir_name] = (f"no {kind.replace('_', ' ')} in the library fits {_need_text(need)}. Closest: "
-                                   + "; ".join(closest(need, entries) or ["none of that kind"]))
+                                   + "; ".join(closest(need, entries) or ["none of that kind"])
+                                   + (_AHC_ONLY if source == "ahc" else ""))
             continue
         placed = None
+        if need.get("on") == "heater_shaker":
+            placed = _place_on_heater_shaker(deck, candidates, ir_name, need)
+            if placed is None:
+                unresolved[ir_name] = ("no plate that fits stands low enough on a heater-shaker for the channels to travel "
+                                       "over, or no free rails for its carrier (MFX_CAR_L4_SHAKER, 7 tracks)")
+                continue
+            mapping[ir_name] = placed
+            continue
         if kind == "tube":
             placed = (_place_plr_tube(deck, candidates, ir_name, need) if source == "plr"
                       else _place_tube(deck, candidates, ir_name, need))
@@ -393,7 +431,8 @@ def resolve(needs: Dict[str, Dict[str, Any]], base_deck: Dict[str, Any], root: P
         if placed is None:
             unresolved[ir_name] = (f"{', '.join(e['venus_type'] for e in candidates[:3])} would fit {_need_text(need)}, "
                                    "but no carrier on the deck has a free site for it and no library carrier fits on the "
-                                   "free rails")
+                                   "free rails" + (" (AHC mode: on a carrier AHC accepts, low enough for the channels to "
+                                                   "travel over)" if source == "ahc" else ""))
             continue
         mapping[ir_name] = placed
 
@@ -409,6 +448,11 @@ def resolve(needs: Dict[str, Dict[str, Any]], base_deck: Dict[str, Any], root: P
     return Resolution(config, {"labware": mapping, "operator_changes": changes}, unresolved)
 
 
+_AHC_ONLY = (". AHC mode: only the labware AHC's STARlet accepts can be placed (its tip racks, two 96-well plates and "
+             "two troughs; no tubes and no devices), so change the need to one of those, and make what nothing on the "
+             "robot can do a manual step")
+
+
 def _need_text(need: Dict[str, Any]) -> str:
     if need["kind"] == "tip_rack":
         return f"tips of at least {float(need.get('tip_volume_ul', 0)):g} uL" + (
@@ -422,7 +466,7 @@ def _place_on_carrier(deck: _Deck, candidates, entries, ir_name, need) -> Option
         # 2. a free site on a carrier that is on the deck (or that this stage added)
         for carrier in deck.carriers:
             for slot, site in deck.free_sites(carrier):
-                if _site_fits(site, e):
+                if _site_fits(site, e) and deck.site_ok(carrier, slot, e):
                     deck.labware[ir_name] = _labware_spec(e, carrier["name"], slot, need["kind"])
                     ce = deck.entry(carrier)
                     action = "add_labware" if not carrier.get("added") else "add_carrier"
@@ -430,15 +474,51 @@ def _place_on_carrier(deck: _Deck, candidates, entries, ir_name, need) -> Option
         # 3. a library carrier on free rails
         for ce in sorted((c for c in entries if c["kind"] == "carrier" and any(_site_fits(s, e) for s in c["sites"])),
                          key=lambda c: _carrier_rank(c, need["kind"])):
-            rails = deck.free_rails(ce["tracks"])
+            slots = [i for i, s in reversed(list(enumerate(ce["sites"]))) if _site_fits(s, e) and deck.site_ok(ce, i, e)]
+            rails = deck.free_rails(ce["tracks"]) if slots else None
             if rails is None:
                 continue
             carrier = _carrier_spec(ce, f"{ce['venus_type']}_{rails}", rails)
             deck.carriers.append(carrier)
-            slot = next(i for i, s in reversed(list(enumerate(ce["sites"]))) if _site_fits(s, e))
+            slot = slots[0]
             deck.labware[ir_name] = _labware_spec(e, carrier["name"], slot, need["kind"])
             return _record(e, ce, carrier, slot, len(ce["sites"]), "add_carrier", need)
     return None
+
+
+def _place_on_heater_shaker(deck: _Deck, candidates, ir_name, need) -> Optional[Dict[str, Any]]:
+    """A plate on a Hamilton Heater Shaker (pipeline/plr_catalog.py, HEATER_SHAKER): a free module position of a
+    heater-shaker carrier this stage already added, else a new MFX_CAR_L4_SHAKER on free rails, rear-most position
+    first. Each plate gets its own heater-shaker."""
+    from pipeline.plr_catalog import DEVICE_CARRIER, HEATER_SHAKER, too_tall_on_heater_shaker
+
+    e = next((c for c in candidates if not too_tall_on_heater_shaker(c["factory"])), None)
+    if e is None:  # every plate that fits would stand above the channels' travel height there
+        return None
+    carrier = None
+    for c in deck.carriers:
+        if c.get("factory") == DEVICE_CARRIER["factory"]:
+            used = {m["site"] for m in deck.machines.values() if m.get("carrier") == c["name"]}
+            free = [s for s in reversed(range(DEVICE_CARRIER["sites"])) if s not in used]
+            if free:
+                carrier, site = c, free[0]
+                break
+    if carrier is None:
+        rails = deck.free_rails(DEVICE_CARRIER["tracks"])
+        if rails is None:
+            return None
+        carrier = {"name": f"{DEVICE_CARRIER['factory']}_{rails}", "factory": DEVICE_CARRIER["factory"], "rails": rails,
+                   "venus_type": DEVICE_CARRIER["factory"], "added": True, "modules": True,
+                   "tracks": DEVICE_CARRIER["tracks"]}
+        deck.carriers.append(carrier)
+        site = DEVICE_CARRIER["sites"] - 1
+    machine_id = f"heater_shaker_{len(deck.machines) + 1}"
+    deck.machines[machine_id] = {**HEATER_SHAKER, "carrier": carrier["name"], "site": site, "rails": carrier["rails"]}
+    deck.labware[ir_name] = {"factory": e["factory"], "kind": "plate", "on": machine_id, "venus_type": e["venus_type"]}
+    record = _record(e, None, carrier, site, DEVICE_CARRIER["sites"], "add_carrier", need)
+    record["device"] = {"id": machine_id, "model": HEATER_SHAKER["model"],
+                        "speed_rpm": HEATER_SHAKER["speed_rpm"], "max_temperature_c": HEATER_SHAKER["max_temperature_c"]}
+    return record
 
 
 def _place_tube(deck: _Deck, candidates, ir_name, need) -> Optional[Dict[str, Any]]:
@@ -468,7 +548,7 @@ def _place_plr_tube(deck: _Deck, candidates, ir_name, need) -> Optional[Dict[str
     already added takes the next tube, else a new one goes on free rails."""
     for e in candidates:
         ce = deck.by_type.get(e["carrier_factory"].lower())
-        if ce is None:
+        if ce is None or not deck.site_ok(ce, len(ce["sites"]) - 1, e):  # a tube that would stand too high
             continue
         for carrier in deck.carriers:
             if carrier.get("added") and carrier.get("factory") == e["carrier_factory"]:
@@ -494,15 +574,20 @@ def _config(deck: _Deck, renames: Dict[str, str], base: Dict[str, Any], name: st
             labware[renames[lid]] = {**spec, "venus_id": lid}
         else:
             labware[lid] = spec
+    library = {"plr": "PyLabRobot's labware library and devices", "ahc": "the labware AHC's STARlet accepts"}.get(
+        base.get("catalog"), "VENUS's labware library")
     config = {
         "description": f"Deck for {name}, built by pipeline/deck_builder.py on {base.get('source', {}).get('venus_layout', 'the instrument deck')} "
-                       f"from {'PyLabRobot' if base.get('catalog') == 'plr' else 'VENUS'}'s labware library. Labware IDs are the protocol's "
+                       f"from {library}. Labware IDs are the protocol's "
                        "IR names; labware the protocol does not use keeps its VENUS ID. Carriers marked `added` are not on the deck yet.",
         "deck": base["deck"], "instrument": base.get("instrument"), "source": base.get("source", {}),
         "carriers": deck.carriers, "labware": labware,
     }
-    if base.get("catalog"):
-        config["catalog"] = base["catalog"]
+    if deck.machines:
+        config["machines"] = deck.machines
+    for key in ("catalog", "devices", "tracks"):
+        if base.get(key):
+            config[key] = base[key]
     return config
 
 

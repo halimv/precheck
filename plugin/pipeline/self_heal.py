@@ -241,10 +241,13 @@ def heal_with_ladder(protocol: Dict[str, Any], deck_config: Dict[str, Any], work
     tiers: List[Dict[str, Any]] = []
     result = None
     for model in models:
-        healer_obj = SelfHealer(deck_config=deck_config, backend=make_backend(healer, model), work_dir=work_dir,
+        backend = make_backend(healer, model)
+        healer_obj = SelfHealer(deck_config=deck_config, backend=backend, work_dir=work_dir,
                                 feedback_mode=feedback_mode)
         result = healer_obj.heal(current, max_rounds=max_rounds, escalate_after=escalate_after, intent_of=protocol)
-        tier = {"model": model, "status": result.status, "rounds": result.rounds}
+        # what this model was paid (the Claude CLI's total_cost_usd; a local model costs nothing)
+        tier = {"model": model, "status": result.status, "rounds": result.rounds,
+                "cost_usd": round(float(getattr(backend, "cost_usd", 0.0) or 0.0), 6)}
         tiers.append(tier)
         if on_tier:
             on_tier(tier)

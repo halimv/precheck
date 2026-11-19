@@ -52,7 +52,7 @@ from pipeline.stage4_visualizer import VisualizerSession, replay, start_visualiz
 from pipeline.stage5_executor import BACKENDS, MODES, ExecutionError, HardwareExecutor  # noqa: E402
 
 from pipeline import paths  # noqa: E402
-from pipeline.plr_catalog import starting_deck, target_of  # noqa: E402
+from pipeline.plr_catalog import DEFAULT_TARGET, TARGETS, TO_AHC, starting_deck, target_of  # noqa: E402
 from pipeline.deck_view import deck_view  # noqa: E402
 from pipeline.design_review import review as design_review  # noqa: E402
 
@@ -75,9 +75,10 @@ class Run:
     {"kind": "revise", "from", "note"} (a passing protocol and the change asked for)."""
 
     def __init__(self, source: Dict[str, Any], healer: str, model: Optional[str], max_rounds: int, feedback: str,
-                 escalate: bool = True, target: str = "lab"):
+                 escalate: bool = True, target: str = DEFAULT_TARGET):
         self.id = uuid.uuid4().hex[:8]
-        self.target = target  # "lab": the lab's labware, ready for AHC; "plr": precheck alone, PyLabRobot's catalog
+        # "plr": PreCheck alone, PyLabRobot's labware and devices; "ahc": only what AHC accepts; "lab": the lab's labware
+        self.target = target
         self.source = source
         self.healer, self.model, self.max_rounds, self.feedback = healer, model, max_rounds, feedback
         self.escalate = escalate  # let a repeating failure escalate to a knowledge-base proposal
@@ -126,9 +127,12 @@ def _protocol_for(run: Run):
     if src["kind"] == "protocol":
         return yaml.safe_load((PROTOCOLS / src["file"]).read_text()), src["file"], None
     deck_file = _instrument_deck_file()
-    # the deck its needs resolve against: the lab's STARlet, or an empty STAR deck (precheck alone); a revision keeps
-    # the target of the protocol it revises
-    base_deck = starting_deck(deck_file, run.target, src.get("from") if src["kind"] == "revise" else None)
+    # the deck its needs resolve against: the lab's STARlet, or an empty STAR deck (PreCheck alone, or AHC mode); a
+    # revision keeps the target of the protocol it revises, except a move to AHC, which revises onto the AHC deck
+    if src.get("to_ahc"):
+        base_deck = starting_deck(deck_file, "ahc", src["from"], keep_target=False)
+    else:
+        base_deck = starting_deck(deck_file, run.target, src.get("from") if src["kind"] == "revise" else None)
     if src["kind"] == "text":
         run.emit("draft_request", {"what": "Drafting the protocol and choosing its labware with Claude"})
         d = draft(src.get("path") or src["text"], base_deck, deck_file=deck_file, out=io.StringIO())
@@ -276,9 +280,10 @@ def _settings(body: Dict[str, Any]) -> Dict[str, Any]:
     if feedback not in ("translated", "raw"):
         abort(Response(json.dumps({"error": "feedback must be 'translated' or 'raw'."}), 400, mimetype="application/json"))
     escalate = body.get("escalate", True)
-    target = body.get("target", "lab")
-    if target not in ("lab", "plr"):
-        abort(Response(json.dumps({"error": "target must be 'lab' or 'plr'."}), 400, mimetype="application/json"))
+    target = body.get("target", DEFAULT_TARGET)
+    if target not in TARGETS:
+        abort(Response(json.dumps({"error": f"target must be one of {', '.join(TARGETS)}."}), 400,
+                       mimetype="application/json"))
     return {"target": target, "healer": healer, "model": body.get("model") or None, "feedback": feedback,
             "max_rounds": max(1, min(int(body.get("max_rounds", 5)), 10)),
             "escalate": escalate not in (False, "false", "0", "")}
@@ -329,12 +334,15 @@ def revise_run(run_id: str):
     if any(not r.finished for r in RUNS.values()):
         return jsonify({"error": "A run is already in progress."}), 409
     body = request.get_json(force=True)
-    note = (body.get("note") or "").strip()
+    to_ahc = bool(body.get("to_ahc"))  # ready for AHC: move it onto AHC's labware
+    note = TO_AHC if to_ahc else (body.get("note") or "").strip()
     if not note:
         return jsonify({"error": "Say what to change."}), 400
     settings = {"healer": parent.healer, "model": parent.model, "feedback": parent.feedback,
-                "max_rounds": parent.max_rounds, "escalate": parent.escalate, "target": parent.target}
-    return _start(Run(source={"kind": "revise", "from": parent.passing, "name": parent.name, "note": note}, **settings))
+                "max_rounds": parent.max_rounds, "escalate": parent.escalate,
+                "target": "ahc" if to_ahc else parent.target}
+    return _start(Run(source={"kind": "revise", "from": parent.passing, "name": parent.name, "note": note,
+                              "to_ahc": to_ahc}, **settings))
 
 
 @app.get("/api/runs/<run_id>/events")

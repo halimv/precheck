@@ -13,7 +13,9 @@ STARlet) is read directly, with every carrier and labware built as config/venus_
 IDs are the VENUS IDs.
 
 A deck config may also list `machines` (heater-shakers). Labware with `"on": "<machine id>"`
-sits on that machine instead of a carrier slot, so incubate and shake steps can reach it.
+sits on that machine instead of a carrier slot, so incubate and shake steps can reach it. A machine with a
+`"carrier"` and `"site"` is a module of that carrier (an MFX carrier such as MFX_CAR_L4_SHAKER, whose deck-config
+entry has `"modules": true`); one without sits on the deck's rails itself.
 """
 
 import json
@@ -135,13 +137,27 @@ def deck_config_for(protocol: Dict[str, Any], root: Path = ROOT) -> Dict[str, An
     return load_deck_config(str(paths.resolve(name) if not Path(name).is_absolute() else name))
 
 
-def make_resource(spec: Dict[str, Any], name: str) -> plr.Resource:
+def factory_of(name: str) -> Any:
+    """PyLabRobot's factory of that name, else the one for a type AHC defines itself (pipeline/ahc_labware.py)."""
+    factory = getattr(plr, name, None)
+    if factory is None:
+        from pipeline.ahc_labware import FACTORIES
+        factory = FACTORIES.get(name)
+    if factory is None:
+        raise KeyError(f"neither PyLabRobot nor AHC has labware named '{name}'")
+    return factory
+
+
+def make_resource(spec: Dict[str, Any], name: str, modules: Optional[Dict[int, Any]] = None) -> plr.Resource:
     """A carrier or labware from its deck-config entry: PyLabRobot's factory, or, with `"build": "venus"`, the
-    VENUS definition in config/Labware (pipeline/venus_labware.py)."""
+    VENUS definition in config/Labware (pipeline/venus_labware.py). An MFX carrier (`"modules": true`) is built with
+    the machines that are its modules, by site."""
     if spec.get("build") == "venus":
         from pipeline.venus_labware import make
         return make(spec["venus"], name, factory=spec.get("factory"), role=spec.get("role"))
-    return getattr(plr, spec["factory"])(name=name)
+    if spec.get("modules"):
+        return factory_of(spec["factory"])(name=name, modules=modules or {})
+    return factory_of(spec["factory"])(name=name)
 
 
 def _build_machine(machine_id: str, spec: Dict[str, Any]) -> Machine:
@@ -186,13 +202,15 @@ def build_deck(
     """
     deck = getattr(plr, config["deck"])()
 
-    carriers = {}
-    for spec in config["carriers"]:
-        carriers[spec["name"]] = make_resource(spec, spec["name"])
-
     resources: Dict[str, plr.Resource] = {}
     for machine_id, spec in config.get("machines", {}).items():
         resources[machine_id] = _build_machine(machine_id, spec)
+
+    carriers = {}
+    for spec in config["carriers"]:
+        modules = {m["site"]: resources[mid] for mid, m in config.get("machines", {}).items()
+                   if m.get("carrier") == spec["name"]}
+        carriers[spec["name"]] = make_resource(spec, spec["name"], modules)
 
     for labware_id, spec in config["labware"].items():
         if spec["kind"] == "trash":
@@ -210,7 +228,8 @@ def build_deck(
     for spec in config["carriers"]:
         deck.assign_child_resource(carriers[spec["name"]], rails=spec["rails"])
     for machine_id, spec in config.get("machines", {}).items():
-        deck.assign_child_resource(resources[machine_id], rails=spec["rails"])
+        if not spec.get("carrier"):  # a module of a carrier is placed with it
+            deck.assign_child_resource(resources[machine_id], rails=spec["rails"])
 
     for labware_id, volume in (initial_volumes_ul or {}).items():
         wells = loaded_wells(labware_id)

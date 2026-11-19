@@ -258,10 +258,12 @@ function deckBlock(report) {
   const view = report.deck_view;
   if (!view) return null;
   return el("div", { class: "block" },
-    el("h4", {}, "The deck", info(report.target === "plr"
-      ? "Built for PreCheck alone from PyLabRobot's catalog on an empty STAR deck. Red: a potential problem. Yellow: an assumption Claude made about it. Hover any labware or carrier for a photo and details."
+    el("h4", {}, "The deck", info(report.target === "ahc"
+      ? "Built in AHC mode, from the labware AHC's STARlet accepts, on an empty STAR deck. Red: a potential problem. Yellow: an assumption Claude made about it. Hover any labware or carrier for a photo and details."
+      : report.target === "plr"
+      ? "Built for PreCheck alone from PyLabRobot's catalog and devices on an empty STAR deck. Red: a potential problem. Yellow: an assumption Claude made about it. Hover any labware or carrier for a photo and details."
       : "Your STARlet's deck (its VENUS layout) with what this protocol adds. Red: a potential problem. Yellow: an assumption Claude made about it. Hover any labware or carrier for a photo and details.")),
-    deckView(view, { usedOnly: report.target !== "plr" }));
+    deckView(view, { usedOnly: report.target === "lab" }));
 }
 
 function outputBlock(report) {
@@ -326,10 +328,25 @@ function improveBlock(report, runId) {
 function handOffBlock(report) {
   if (report.target === "plr") {
     const block = el("div", { class: "block" },
-      el("h4", {}, "Run it", info("PreCheck alone checked this on PyLabRobot's STAR model with PyLabRobot's labware. It is not tied to any lab's deck.")));
+      el("h4", {}, "Run it", info("PreCheck alone checked this on PyLabRobot's STAR model with PyLabRobot's labware and devices. It is not limited to what AHC accepts and not tied to any lab's deck.")));
     block.append(el("p", {}, el("span", { class: "mono", text: report.files.script }),
       el("span", { class: "muted", text: "  a standalone PyLabRobot script: rehearse it with --backend chatterbox" })));
-    block.append(el("p", { class: "note", text: "To test it with your actual labware, check the same protocol again with \"PreCheck + AHC\": the deck is then built from your lab's VENUS library on your STARlet, and AHC can run it there with an on-site deck check." }));
+    const devices = report.device_steps || [];
+    if (devices.length) {
+      block.append(el("p", { class: "muted", text: `${devices.length} step(s) run on a device in the simulation (${[...new Set(devices.map((d) => d.device))].join(", ")}) instead of by hand.` }));
+    }
+    const moved = (report.ahc && report.ahc.not_on_layout.length) || 0;
+    const go = el("button", { type: "button", class: "secondary", text: "Move it to AHC" });
+    go.addEventListener("click", async () => {
+      go.disabled = true;
+      const res = await fetch(`/api/runs/${state.runId}/revise`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ to_ahc: true }) });
+      const data = await res.json();
+      if (!res.ok) { go.disabled = false; alert(data.error || "Could not start."); return; }
+      follow(data.run_id);
+    });
+    block.append(el("p", { class: "note" },
+      `Ready for AHC's simulator? ${moved ? `${moved} item(s) of this deck are not on AHC's list. ` : ""}Moving it to AHC revises it onto the labware AHC accepts (device steps become manual steps), checks it in AHC mode, and saves it as the next version. `,
+      go));
     return block;
   }
   const ahc = report.ahc;
@@ -340,6 +357,8 @@ function handOffBlock(report) {
   const line = el("p", {});
   if (ahc.not_on_layout.length) {
     line.append(el("span", { class: "flag", text: `AHC layout is missing ${ahc.not_on_layout.length} item(s). `, "data-tip": ahc.not_on_layout.join(" · ") }));
+  } else if (ahc.loader && ahc.loader.ok) {
+    line.append(el("span", { class: "ok-text", text: "AHC layout: the whole deck is on it, and AHC's own loader accepts it. " }));
   } else {
     line.append(el("span", { class: "ok-text", text: "AHC layout: the whole deck is on it. " }));
   }
@@ -363,7 +382,7 @@ function onDone(done) {
   const runId = state.runId;
   const card = el("section", { class: "card result-card" },
     el("header", {}, el("h3", { text: titles[done.status] || done.status }),
-      passing ? el("span", { class: `target-chip ${done.report.target || "lab"}`, text: done.report.target === "plr" ? "PreCheck alone" : "PreCheck + AHC" }) : null,
+      passing ? el("span", { class: `target-chip ${done.report.target || "lab"}`, text: targetLabel(done.report.target) }) : null,
       el("span", { class: "meta", text: passing ? `${done.step_count} steps · checked on ${done.report.simulated_on}` : "" })));
 
   if (passing) {
@@ -451,7 +470,7 @@ async function startRun(event) {
   form.set("feedback", $("feedback").value);
   form.set("max_rounds", String(Number($("max-rounds").value) || 5));
   form.set("escalate", String($("escalate").checked));
-  form.set("target", (document.querySelector('input[name="target"]:checked') || {}).value || "lab");
+  form.set("target", (document.querySelector('input[name="target"]:checked') || {}).value || "plr");
   if (state.tab === "saved") form.set("protocol", $("protocol").value);
   else if ($("file").files[0]) form.set("file", $("file").files[0]);
   else form.set("text", $("text").value);

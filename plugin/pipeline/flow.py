@@ -2,7 +2,8 @@
 write it to healed/, review it, and hand it on.
 
 Nothing is written unless the protocol passes the simulator and does what its SOP requires (pipeline/fidelity.py).
-A passing protocol leaves these in healed/:
+In AHC mode (target "ahc", pipeline/plr_catalog.py) it must also go to AHC whole: every item on the AHC layout, and
+AHC's own loader willing to load it (pipeline/ahc_check.py). A passing protocol leaves these in healed/:
     <stem>.json             the IR that passed compile and simulate on the instrument's model
     <stem>_plr.py           the same protocol as a standalone PyLabRobot script
     <stem>_heal_log.json    every round: the failure, the model's edits, the harness's verdict
@@ -56,14 +57,25 @@ class NotPassing(ValueError):
         self.gate = gate
 
 
+class NotAHCReady(ValueError):
+    """AHC mode: the protocol passes, but AHC would not load its deck, so it is not written to healed/."""
+
+    def __init__(self, problems: List[str]):
+        super().__init__("not written: AHC mode, and AHC would not load this deck:\n"
+                         + "\n".join(f"  - {p}" for p in problems))
+        self.problems = problems
+
+
 def finish(protocol: Dict[str, Any], deck_config: Dict[str, Any], stem: str, rounds: List[Dict[str, Any]],
            status: str = "PASSED", healed: Path = HEALED, plugins: Optional[Path] = None,
-           tiers: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+           tiers: Optional[List[Dict[str, Any]]] = None, cost: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
     """Write a passing protocol's files and return the report (also saved as <stem>_report.json).
 
     Nothing is written unless the protocol passes the gate now: the compiler and the simulator on the instrument's
     model, checked again here, whatever the caller's status says. A protocol that does not pass raises
-    NotPassing and leaves healed/ untouched."""
+    NotPassing and leaves healed/ untouched; in AHC mode, one whose deck AHC would not load raises NotAHCReady.
+    `cost` is what the models were paid for it, in USD ({"drafting": .., "repairs": ..})."""
+    from pipeline.plr_catalog import target_of
     from pipeline.self_heal import SelfHealer
     gate = SelfHealer(deck_config=deck_config, work_dir=str(paths.BUILD / "gate" / stem)).evaluate(protocol, 0)
     if not gate.passed:
@@ -71,6 +83,18 @@ def finish(protocol: Dict[str, Any], deck_config: Dict[str, Any], stem: str, rou
     faithful = fidelity.check(protocol, {lid: spec["kind"] for lid, spec in deck_config["labware"].items()})
     if faithful["errors"]:
         raise NotFaithful(faithful["errors"])
+    target = target_of(deck_config)
+    ahc = load_ahc_types(ROOT, plugins)
+    layout, problems, warnings = to_ahc_layout(deck_config, ahc, protocol.get("initial_volumes_ul"))
+    loader: Dict[str, Any] = {"ran": False, "why": "only AHC mode asks AHC's loader"}
+    if target == "ahc":
+        if problems:
+            raise NotAHCReady(problems)
+        from pipeline import ahc_check
+        loader = ahc_check.preview(layout)
+        if loader.get("ran") and not loader.get("ok"):
+            raise NotAHCReady([f"[{loader.get('code')}] {loader.get('message')}"
+                               + (f" ({loader['hint']})" if loader.get("hint") else "")])
     healed.mkdir(exist_ok=True)
     ir_path, plr_path = healed / f"{stem}.json", healed / f"{stem}_plr.py"
     ir_path.write_text(json.dumps(protocol, indent=2))
@@ -78,8 +102,6 @@ def finish(protocol: Dict[str, Any], deck_config: Dict[str, Any], stem: str, rou
                                            f"healed/{plr_path.name}"))
     (healed / f"{stem}_heal_log.json").write_text(json.dumps(rounds, indent=2))
 
-    ahc = load_ahc_types(ROOT, plugins)
-    layout, problems, warnings = to_ahc_layout(deck_config, ahc, protocol.get("initial_volumes_ul"))
     layout_path = healed / f"{stem}.ahc_layout.yaml"
     write_layout(layout, layout_path, f"healed/{stem}.json", problems, warnings)
 
@@ -89,8 +111,10 @@ def finish(protocol: Dict[str, Any], deck_config: Dict[str, Any], stem: str, rou
     report = {
         "status": status,
         "name": stem,
-        # "lab": built from the lab's labware on its STARlet, ready for AHC; "plr": precheck alone, PyLabRobot's catalog
-        "target": "plr" if deck_config.get("catalog") == "plr" else "lab",
+        # "plr": PreCheck alone, PyLabRobot's labware and devices; "ahc": only what AHC accepts, and AHC loads it;
+        # "lab": built from the lab's labware on its STARlet
+        "target": target,
+        "cost_usd": {**(cost or {}), "total": round(sum((cost or {}).values()), 4)},
         "protocol_name": protocol.get("protocol_name"),
         "steps": len(protocol.get("steps", [])),
         "repair_rounds": max(len(rounds) - 1, 0),
@@ -101,8 +125,10 @@ def finish(protocol: Dict[str, Any], deck_config: Dict[str, Any], stem: str, rou
                   "report": _shown(healed / f"{stem}_report.json")},
         "review": review(protocol, deck_config),
         "suggestions": suggestions(protocol, deck_config),
-        "ahc": {"accepted_types_from": ahc.get("source"), "not_on_layout": problems, "differs_from_venus": warnings},
+        "ahc": {"accepted_types_from": ahc.get("source"), "not_on_layout": problems, "differs_from_venus": warnings,
+                "loader": loader},
         "manual_steps": manual_steps(protocol),
+        "device_steps": device_steps(protocol, deck_config),
         "fidelity": {**{k: v for k, v in faithful.items() if k != "errors"},
                      "scope": protocol.get("requirements_scope"), "outside_run": protocol.get("outside_run") or []},
     }
@@ -139,11 +165,29 @@ def manual_steps(protocol: Dict[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
+def device_steps(protocol: Dict[str, Any], deck_config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The steps a device does (incubate, shake on a heater-shaker), each with the device and its settings: work that
+    would otherwise be manual, and that the simulator ran."""
+    from pipeline.stage2_compiler import DEVICE_ACTIONS
+    machines = deck_config.get("machines", {})
+    out = []
+    for s in protocol.get("steps", []):
+        if s.get("action") not in DEVICE_ACTIONS:
+            continue
+        on = (deck_config["labware"].get(s.get("labware")) or {}).get("on")
+        out.append({"step": s.get("step"), "action": s["action"], "labware": s.get("labware"),
+                    "device": (machines.get(on) or {}).get("model", on),
+                    **{k: s[k] for k in ("temperature_c", "speed_rpm", "duration_s") if s.get(k) is not None},
+                    "description": s.get("description")})
+    return out
+
+
 def passed_banner(target: str = "lab") -> str:
-    """PreCheck + AHC: built from the lab's labware, ready to hand to AHC. PreCheck alone: checked on PyLabRobot's
-    labware, not yet on the lab's."""
-    return ("PASSED: ready (PreCheck alone, PyLabRobot labware; check it with your lab's labware before AHC)"
-            if target == "plr" else "PASSED: ready for AHC")
+    """What passing means for each target: PreCheck alone is checked on PyLabRobot's labware and devices, not yet on
+    AHC's; AHC mode is checked against AHC's own loader too."""
+    return {"plr": "PASSED: ready (PreCheck alone, PyLabRobot labware and devices; move it to AHC with --to-ahc)",
+            "ahc": "PASSED: ready for AHC (AHC mode: only AHC's labware, and AHC loads the deck)"}.get(
+        target, "PASSED: ready for AHC")
 
 
 def result_summary(status: str, tiers: List[Dict[str, Any]], max_rounds: int, log: Path, protocol_name: str,

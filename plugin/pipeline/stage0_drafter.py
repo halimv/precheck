@@ -138,6 +138,33 @@ EXTENDED = """- empty: aspirate everything in a plate column into the waste (vol
 tips must be off first. Only plates placed on a heater-shaker can be incubated or shaken.
 """
 
+DEVICES_TEXT = """
+# Devices
+The deck can hold Hamilton Heater Shakers (PyLabRobot simulates them): 20-2000 rpm, heating up to 105 C, no \
+cooling, one 96-well plate each. A plate the protocol incubates, heats, shakes or mixes by vortexing goes on one: \
+give its labware need "on": "heater_shaker" (e.g. "lysis_plate": {"kind": "plate", "wells": 96, \
+"min_capacity_ul": 1000, "on": "heater_shaker"}). The robot pipettes into it there, and incubate / shake steps \
+do on the robot what would otherwise be manual: an incubation is "incubate" with the protocol's temperature_c and \
+duration_s (with speed_rpm too when the protocol rotates or shakes it, as a "shake" step); vortexing is a "shake" at \
+2000 rpm for the protocol's time. Say in "assumptions" what each device step stands in for. There is no \
+centrifuge, and labware does not move between devices and carriers: a spin, and anything done to labware off the \
+deck, stays a manual step.
+"""
+
+TARGET_TEXT = {
+    "plr": """
+# Target: PreCheck alone
+Any labware PyLabRobot has a model of may be used (the library below), and the devices above. The plan is not \
+limited to what AHC accepts; it is moved onto AHC's labware later, when it goes to AHC.
+""",
+    "ahc": """
+# Target: AHC
+The plan must run on AHC's STARlet as it is: only the labware below (AHC's own list: no tubes, no devices). A \
+volume that does not fit goes into a deep-well plate or a trough, or in several cycles; a step that needs a tube, \
+a device or anything off the deck is a manual step.
+""",
+}
+
 REVISE = """
 # Current plan
 The plan below was drafted from this protocol, then repaired until it passed the simulator.{history}
@@ -287,22 +314,29 @@ def available(base_deck: Dict[str, Any], root: Path = ROOT) -> Dict[str, str]:
         return ", ".join(fmt.format(v) for v in values[:14]) + (" and more" if len(values) > 14 else "")
 
     tips = sorted({(e["tip_volume_ul"], e["filter"]) for e in entries if e["kind"] == "tip_rack"})
-    library = (f"tips of {', '.join(f'{v:g} uL' + (' (filter)' if f else '') for v, f in tips)}; "
-               f"96-well plates of {sizes('plate', 'capacity_ul', 1, '{:g}')} uL per well; "
-               f"reservoirs of {sizes('reservoir', 'capacity_ul', 1000, '{:g}')} mL; "
-               f"tubes of {sizes('tube_rack', 'capacity_ul', 1000, '{:g}')} mL")
-    return {"deck": "; ".join(on_deck) or "nothing", "library": library}
+    parts = [f"tips of {', '.join(f'{v:g} uL' + (' (filter)' if f else '') for v, f in tips)}"]
+    for kind, words, key, unit, measure in (("plate", "96-well plates of", "capacity_ul", 1, "uL per well"),
+                                            ("reservoir", "reservoirs of", "capacity_ul", 1000, "mL"),
+                                            ("tube_rack", "tubes of", "capacity_ul", 1000, "mL")):
+        found = sizes(kind, key, unit, "{:g}")
+        parts.append(f"{words} {found} {measure}" if found else f"no {words.split(' of')[0].replace('96-well ', '')}")
+    return {"deck": "; ".join(on_deck) or "nothing", "library": "; ".join(parts)}
 
 
 def build_prompt(source_text: str, base_deck: Dict[str, Any], pdf: Optional[Path] = None,
                  requirements: Optional[List[Dict[str, Any]]] = None) -> str:
-    has_devices = bool(base_deck.get("machines"))
+    devices = devices_of(base_deck)
+    has_devices = bool(devices)
     actions = ACTIONS if has_devices else tuple(a for a in ACTIONS if a not in ("empty", "incubate", "shake"))  # manual stays
     source = source_text or f"(The protocol is in the PDF file {pdf.name} in the current directory; read it.)"
     reqs = (fidelity.prompt_lines(requirements) if requirements else
             "(None were read. Keep every volume and number of the protocol exactly; steps need no \"sop\" tag.)")
+    extended = EXTENDED if has_devices else ""
+    if "heater_shaker" in (base_deck.get("devices") or ()):
+        extended += DEVICES_TEXT
+    extended += TARGET_TEXT.get(base_deck.get("catalog"), "")
     return PROMPT.format(**available(base_deck), well_min=30, actions=", ".join(actions),
-                         extended=EXTENDED if has_devices else "", requirements=reqs, source=source)
+                         extended=extended, requirements=reqs, source=source)
 
 
 def extract_requirements(src: Dict[str, Any], model: Optional[str] = None, out: TextIO = sys.stdout,
@@ -350,13 +384,19 @@ def extract_plan(reply: str) -> Dict[str, Any]:
     return plan
 
 
-def structural_errors(plan: Dict[str, Any]) -> List[str]:
+def devices_of(base_deck: Dict[str, Any]) -> tuple:
+    """The devices a plan may put a plate on: those the target offers (PreCheck alone: pipeline/plr_catalog.DEVICES),
+    or the kinds of machine already on the deck."""
+    return tuple(sorted(set(base_deck.get("devices") or ()) | {m["kind"] for m in base_deck.get("machines", {}).values()}))
+
+
+def structural_errors(plan: Dict[str, Any], devices: tuple = ()) -> List[str]:
     """Problems that stop the IR from compiling at all, before any labware is looked up."""
     steps = plan.get("steps")
     if not isinstance(steps, list) or not steps:
         return ["'steps' must be a non-empty list"]
     needs = plan.get("labware")
-    errors = deck_builder.need_errors(needs)
+    errors = deck_builder.need_errors(needs, devices)
     if errors:
         return errors
     kinds = {name: deck_builder.DECK_KIND[need["kind"]] for name, need in needs.items()}
@@ -493,9 +533,12 @@ def _call_claude(prompt: str, workdir: Path, model: Optional[str], allow_read: b
             if ev.get("is_error"):
                 raise DraftError(f"The Claude CLI reported an error: {ev.get('result') or ev.get('subtype')}")
             result.update(text=ev.get("result", ""), session_id=ev.get("session_id"),
-                          cost_usd=float(ev.get("total_cost_usd") or 0.0))
+                          cost_usd=float(ev.get("total_cost_usd") or 0.0), models=sorted(ev.get("modelUsage") or {}))
     proc.wait()
     printer.close()
+    if result.get("models"):  # what this call was paid for, for the record
+        out.write(f"[claude] model(s): {', '.join(result['models'])}; ${result['cost_usd']:.4f}\n")
+        out.flush()
     if proc.returncode != 0 and not result["text"]:
         raise DraftError(f"The Claude CLI exited with code {proc.returncode}: {proc.stderr.read().strip()[:500]}")
     return result
@@ -531,7 +574,7 @@ def _ask_for_plan(prompt: str, base_deck: Dict[str, Any], model: Optional[str], 
             session = reply["session_id"]
             try:
                 plan = extract_plan(reply["text"])
-                errors = structural_errors(plan)
+                errors = structural_errors(plan, devices_of(base_deck))
                 unfaithful = [] if errors else fidelity_errors(plan, requirements or [], revisions, note)
             except ValueError as e:
                 errors, unfaithful = [str(e)], []

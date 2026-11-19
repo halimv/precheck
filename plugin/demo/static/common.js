@@ -174,3 +174,8 @@ function table(headers, rows) {
     el("tbody", {}, ...rows.map((cells) => el("tr", {}, ...cells.map((c) =>
       (c instanceof Node ? el("td", {}, c) : el("td", { class: typeof c === "number" ? "num" : "", text: typeof c === "number" ? fmt(c) : String(c ?? "–") })))))));
 }
+
+// What each target is called on the page: PreCheck alone (PyLabRobot's labware and devices), AHC mode (only what
+// AHC accepts), or the lab's own VENUS labware on its STARlet.
+const TARGET_LABELS = { plr: "PreCheck alone", ahc: "AHC mode", lab: "Lab labware" };
+function targetLabel(target) { return TARGET_LABELS[target] || TARGET_LABELS.lab; }

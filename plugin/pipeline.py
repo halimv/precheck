@@ -31,8 +31,16 @@ labware library. Other ground truth: --instrument, --labware, --deck.
                 Precheck alone can run it (demo/server.py -> Execute); AHC adds supervision on site: error
                 recovery, and catching a deck or instrument that is not what the files say.
 
+Targets (--target; pipeline/plr_catalog.py):
+  plr   PreCheck alone (the default): any labware PyLabRobot has a model of, and the devices PyLabRobot simulates on
+        the STAR's deck (a Hamilton Heater Shaker incubates, shakes and vortexes), not limited by AHC.
+  ahc   AHC mode: only the labware AHC's STARlet accepts, no devices, and a protocol is written only when AHC's own
+        loader would load its deck. For a protocol that must meet AHC's constraints from the start.
+  lab   The lab's VENUS labware, on the deck that is on its STARlet.
+
 Other ways in:
   python pipeline.py --revise healed/serial_dilution.json "use 3 replicate rows instead of 8"
+  python pipeline.py --to-ahc healed/serial_dilution.json      (ready for AHC: move it onto AHC's labware)
   python pipeline.py --protocol protocols/serial_dilution_v1.json --heal
   python pipeline.py protocol.pdf --yes        (no review prompt: scripts, the Claude skill)
 """
@@ -50,7 +58,8 @@ from pipeline.deck import DeckError, deck_config_for, load_deck_config
 from pipeline.plr_catalog import starting_deck, target_of
 from pipeline.design_review import render
 from pipeline import runs, summary
-from pipeline.flow import NotFaithful, NotPassing, finish, next_stem, result_summary
+from pipeline.flow import NotAHCReady, NotFaithful, NotPassing, finish, next_stem, result_summary
+from pipeline.plr_catalog import DEFAULT_TARGET, TARGETS, TO_AHC
 from pipeline.instrument import InstrumentError, load_instrument
 from pipeline.instrument import use as use_ground_truth
 from pipeline.self_heal import CLAUDE_LADDER, CLAUDE_MODEL, SelfHealer, heal_with_ladder, ir_diff
@@ -156,18 +165,36 @@ async def watch_and_ask(protocol, deck_config, name, hints, visualize):
 
 def hand_off(report):
     """What comes after Precheck: the standalone script, and the same deck as an AHC layout."""
-    stem, ahc = report["name"], report["ahc"]
+    stem, ahc, target = report["name"], report["ahc"], report.get("target", "lab")
     banner("Ready to run")
     print(f"Standalone (Precheck only):  python healed/{stem}_plr.py --backend chatterbox   (rehearsal)\n"
           f"                             python demo/server.py -> http://127.0.0.1:8000/execute   (deck checklist, then the STARlet)")
-    print(f"With AHC (optional: supervised run, error recovery, deck check on site): layout written to "
-          f"{report['files']['ahc_layout']}")
-    for p in ahc["not_on_layout"]:
-        print(f"  not on the AHC layout: {p}")
-    for w in ahc["differs_from_venus"]:
-        print(f"  AHC's model differs from VENUS: {w}")
-    if ahc["not_on_layout"]:
-        print("  AHC would not know about the items above; it will ask on site, or the deck needs labware AHC accepts.")
+    if target == "plr":
+        moved = len(ahc["not_on_layout"])
+        print(f"With AHC: this protocol is not limited to AHC's labware ({moved} item(s) AHC would not load). When you "
+              f"are ready for AHC's simulator, move it onto AHC's labware:\n"
+              f"  python pipeline.py --to-ahc healed/{stem}.json")
+    else:
+        loader = ahc.get("loader") or {}
+        checked = (" AHC's own loader accepts it." if loader.get("ok") else
+                   f" ({loader['why']})" if target == "ahc" and not loader.get("ran") else "")
+        print(f"With AHC (supervised run, error recovery, deck check on site): layout written to "
+              f"{report['files']['ahc_layout']}.{checked}")
+        for p in ahc["not_on_layout"]:
+            print(f"  not on the AHC layout: {p}")
+        for w in ahc["differs_from_venus"]:
+            print(f"  AHC's model differs from VENUS: {w}")
+        if ahc["not_on_layout"]:
+            print("  AHC would not know about the items above; it will ask on site, or the deck needs labware AHC accepts.")
+        if target == "ahc":
+            from pipeline import ahc_check
+            python = ahc_check.ahc_python() or "<the Python AHC runs in>"
+            print(f"  Run it in AHC's simulator, step by step:\n"
+                  f"    {python} {ROOT / 'pipeline' / 'ahc_replay.py'} {WORK / 'healed' / (stem + '.json')} --task <task folder>")
+    cost = report.get("cost_usd") or {}
+    if cost.get("total"):
+        print(f"Model cost: ${cost['total']:.3f} (requirements and drafting ${cost.get('drafting', 0):.3f}, "
+              f"repairs ${cost.get('repairs', 0):.3f})")
     print(f"Report (review, suggestions, files): {WORK / report['files']['report']}")
 
 
@@ -200,14 +227,18 @@ def main():
     source.add_argument("--revise", nargs=2, metavar=("HEALED_IR", "CHANGE"),
                         help="Change a healed IR as described (text, or a text file), then check and repair the "
                              "revision and save it to healed/ as the next version")
+    source.add_argument("--to-ahc", metavar="HEALED_IR",
+                        help="Ready for AHC: move a healed IR onto AHC's labware (device steps become manual steps), "
+                             "check it in AHC mode and save it to healed/ as the next version")
     truth = parser.add_argument_group("ground truth (defaults: this lab's STARlet, in config/)")
     truth.add_argument("--instrument", default=None,
                        help="The instrument file: it names the firmware configuration, VENUS's deck template and the "
                             "layout of the deck now (default config/instrument/starlet_F553.json)")
     truth.add_argument("--labware", default=None, help="VENUS's Labware folder (default config/Labware)")
-    truth.add_argument("--target", choices=["lab", "plr"], default="lab",
-                       help="lab: build the deck from this lab's VENUS labware on its STARlet (ready for AHC); plr: precheck "
-                            "alone, on an empty STAR deck with any labware PyLabRobot has a model of")
+    truth.add_argument("--target", choices=list(TARGETS), default=DEFAULT_TARGET,
+                       help="plr (default): PreCheck alone, on an empty STAR deck with any labware PyLabRobot has a model "
+                            "of and the devices it simulates (heater-shaker), not limited by AHC; ahc: only what AHC "
+                            "accepts, written only when AHC would load it; lab: this lab's VENUS labware on its STARlet")
     truth.add_argument("--deck", default=None,
                        help="Deck to draft on: a VENUS .lay or a deck config (default: the instrument's layout)")
     parser.add_argument("--claude-model", default=None, help="Model for the Claude CLI draft and revisions (default: the CLI's)")
@@ -247,21 +278,28 @@ def main():
 
     previous = None  # the healed IR a revision starts from
     previous_name = None
+    spent = {"drafting": 0.0, "repairs": 0.0}  # what the models were paid for this protocol, USD
     try:
-        if args.input or args.revise:
-            revising = json.loads(Path(args.revise[0]).read_text()) if args.revise else None
-            base_deck = starting_deck(deck_file, args.target, revising)  # the deck its needs resolve against
-            print(f"Ground truth: instrument {instrument_module.DEFAULT_INSTRUMENT}, "
-                  + (f"an empty STAR deck, labware from PyLabRobot's catalog (precheck alone)" if target_of(base_deck) == "plr"
-                     else f"deck {deck_file}, labware library {args.labware or 'config/Labware'}"))
-            if args.revise:
-                previous_file = Path(args.revise[0])
+        if args.input or args.revise or args.to_ahc:
+            revised_file = args.revise[0] if args.revise else args.to_ahc
+            revising = json.loads(Path(revised_file).read_text()) if revised_file else None
+            # the deck its needs resolve against; moving to AHC revises onto the AHC deck, whatever it was built on
+            base_deck = (starting_deck(deck_file, "ahc", revising, keep_target=False) if args.to_ahc
+                         else starting_deck(deck_file, args.target, revising))
+            print(f"Ground truth: instrument {instrument_module.DEFAULT_INSTRUMENT}, " + {
+                "plr": "an empty STAR deck, labware and devices from PyLabRobot's catalog (PreCheck alone)",
+                "ahc": "an empty STAR deck, only the labware AHC's STARlet accepts (AHC mode)"}.get(
+                target_of(base_deck), f"deck {deck_file}, labware library {args.labware or 'config/Labware'}"))
+            if revised_file:
+                previous_file = Path(revised_file)
                 previous, previous_name = revising, previous_file.name
-                d = revise_draft(previous, previous_file.stem, read_source(args.revise[1])["text"], base_deck, deck_file, args)
+                note = TO_AHC if args.to_ahc else read_source(args.revise[1])["text"]
+                d = revise_draft(previous, previous_file.stem, note, base_deck, deck_file, args)
             else:
                 banner("Stage 0: drafting the IR with the Claude CLI, then building its deck from the labware library")
                 d = draft(args.input, base_deck, deck_file=deck_file, model=args.claude_model)
                 report_draft(d)
+            spent["drafting"] += d.cost_usd
             protocol, protocol_file = d.protocol, d.path
             if args.draft_only:
                 return
@@ -292,6 +330,7 @@ def main():
                 result, tiers = heal(protocol, protocol_file, deck_config, args)
             except RuntimeError as e:
                 sys.exit(f"\n[self-healing] {e}")
+            spent["repairs"] += sum(t.get("cost_usd", 0.0) for t in tiers)
             print("\n" + result_summary(result.status, tiers, args.max_rounds,
                                         Path(args.output) / stem / "heal_log.json", protocol_file.name,
                                         target=target_of(deck_config)))
@@ -315,10 +354,12 @@ def main():
         if previous is not None:
             print(f"\nChanges from {previous_name} (your request, plus any repairs):")
             print(ir_diff(previous, passing) or "  (no step or volume changes)")
+        print(f"Model cost so far: ${sum(spent.values()):.3f} (requirements and drafting ${spent['drafting']:.3f}, "
+              f"repairs ${spent['repairs']:.3f})")
         try:
             report = finish(passing, deck_config, stem, rounds, status=result.status if args.heal else "PASSED",
-                            tiers=tiers if args.heal else [])
-        except (NotPassing, NotFaithful) as e:  # the gate says no: nothing is written
+                            tiers=tiers if args.heal else [], cost={k: round(v, 4) for k, v in spent.items()})
+        except (NotPassing, NotFaithful, NotAHCReady) as e:  # the gate says no: nothing is written
             sys.exit(f"\n{e}")
         run_dir = runs.record(
             stem, _source(args, protocol_file), passing,
@@ -349,6 +390,7 @@ def main():
         except (DraftError, DeckError, OSError) as e:
             print(f"\n[stage 0] The change could not be made: {e}\nThe protocol above still stands.")
             break
+        spent["drafting"] += d.cost_usd
         protocol, protocol_file, args.heal = d.protocol, d.path, True
 
     hand_off(report)
