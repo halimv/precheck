@@ -146,7 +146,10 @@ give its labware need "on": "heater_shaker" (e.g. "lysis_plate": {"kind": "plate
 "min_capacity_ul": 1000, "on": "heater_shaker"}). The robot pipettes into it there, and incubate / shake steps \
 do on the robot what would otherwise be manual: an incubation is "incubate" with the protocol's temperature_c and \
 duration_s (with speed_rpm too when the protocol rotates or shakes it, as a "shake" step); vortexing is a "shake" at \
-2000 rpm for the protocol's time. Say in "assumptions" what each device step stands in for. There is no \
+2000 rpm for the protocol's time. A heater-shaker holds a plate, not a tube: when the samples are incubated, \
+shaken or vortexed, keep them in the wells of a plate that holds each sample's volume (one sample per row, a \
+deep-well plate when it must), not in single tubes, so the robot does that work; the volumes per sample stay the \
+protocol's. Say in "assumptions" what each device step stands in for. There is no \
 centrifuge, and labware does not move between devices and carriers: a spin, and anything done to labware off the \
 deck, stays a manual step.
 """
