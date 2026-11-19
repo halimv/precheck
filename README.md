@@ -103,9 +103,9 @@ precheck "protocol.txt" --yes          # or a PDF, or the protocol text in quote
 1. **Draft.** Claude (through the Claude CLI) writes the protocol as a structured plan: the steps, the volumes, the
    starting liquids, and the labware it needs by role ("diluent", "culture", "tips"). Every assumption it makes is
    recorded.
-2. **Deck.** Each labware need is matched to a real item in the VENUS library and placed on the deck that is on the
-   STARlet, on a free site. What nothing fits goes back to Claude. The placement is written as a deck config and a
-   mapping, and any carrier the operator must add is listed.
+2. **Deck.** Each labware need is matched to a real item and placed on a free site of a STAR deck, from the catalog
+   of the run's [target](#targets-precheck-alone-ahc-mode-or-the-labs-labware). What nothing fits goes back to Claude.
+   The placement is written as a deck config and a mapping, and any carrier the operator must add is listed.
 3. **Check.** The plan is compiled to PyLabRobot code, and run on a simulated STARlet configured from the instrument's
    firmware report (`plugin/config/instrument/starlet_F553_configuration.json`): its channels, 96 head, iSWAP, deck and
    tip waste. Tips, volumes, piston travel, channel spacing and containers are checked by the device model, so what the
@@ -118,7 +118,39 @@ precheck "protocol.txt" --yes          # or a PDF, or the protocol text in quote
    dilution, dead-volume and fill limits, the tips used) and a list of suggestions. Suggestions are improvements, not
    errors.
 6. **Hand-off.** A passing protocol is written out with its standalone script and an AHC layout. A protocol that does
-   not pass writes nothing to `healed/`.
+   not pass writes nothing to `healed/`. The report says what the models were paid for it (`cost_usd`: reading the
+   requirements, drafting, and every repair round).
+
+## Targets: PreCheck alone, AHC mode, or the lab's labware
+
+`--target` decides what a protocol may use (`plugin/pipeline/plr_catalog.py`):
+
+| Target | Labware and devices | Written when |
+|---|---|---|
+| `plr` (default): **PreCheck alone** | Any labware PyLabRobot has a model of, on an empty STAR deck, and the devices PyLabRobot simulates there: a Hamilton Heater Shaker (on an `MFX_CAR_L4_SHAKER`) incubates, heats, shakes and vortexes a plate, so those steps run on the robot instead of by hand | It passes the simulator and the SOP's requirements |
+| `ahc`: **AHC mode** | Only the carriers and labware AHC's STARlet accepts, on AHC's tracks, under AHC's names; no devices | As above, and every item is on the AHC layout, and AHC's own layout loader accepts the deck (`pipeline/ahc_check.py`) |
+| `lab` | The lab's VENUS library, on the deck that is on its STARlet | As for `plr` |
+
+On an empty STAR deck nothing is placed where it would stand above the height the channels travel at (PyLabRobot
+only warns; AHC refuses it). There is no centrifuge: PyLabRobot models the Agilent VSpin, but a plate reaches it
+through the iSWAP, and PyLabRobot's STAR device has no plate transfer for the iSWAP yet, so a spin stays a manual
+step.
+
+When a PreCheck-alone protocol is ready for AHC's simulator, move it there:
+
+```bash
+precheck --to-ahc healed/<name>.json --yes
+```
+
+It revises the protocol onto AHC's labware (each device step becomes a manual step with the same settings, a tube a
+well or a trough of the same volume), checks it in AHC mode, and saves it as the next version. Then it can run in AHC's
+simulator step by step through AHC's own tools, with no model in the loop:
+
+```bash
+<AHC's python> plugin/pipeline/ahc_replay.py healed/<name>_r2.json --task <task folder>
+```
+
+The demo's Check page offers the same three targets, and a *Move it to AHC* button on a PreCheck-alone result.
 
 ## What a run produces
 
@@ -238,9 +270,10 @@ The pages are in `plugin/demo/`. They read the code from `plugin/` and write to 
 
 ## Hand-off to AHC and the robot
 
-- **AHC (optional):** the AHC layout is copied into the task folder's `.ahc/layouts/`. AHC's simulator then checks the
-  deck and runs the plan. The skill does this in simulate mode. A real robot is run only on site, under AHC's own
-  checks.
+- **AHC (optional):** a protocol made in AHC mode, or moved there with `--to-ahc`, goes to AHC as it is: its AHC
+  layout is copied into the task folder's `.ahc/layouts/`, and AHC's simulator checks the deck and runs the plan (the
+  skill does this in simulate mode, or `pipeline/ahc_replay.py` does it unattended). A real robot is run only on site,
+  under AHC's own checks.
 - **precheck alone:** `python healed/<name>_plr.py --backend chatterbox` rehearses a protocol, and the Execute page
   runs it on the STARlet. The script for the STARlet (`--backend star`) asks you to type `run` first.
 - **Remote:** `config/remote.json` names a Raspberry Pi the STARlet's USB cable is plugged into. The Execute page can

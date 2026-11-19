@@ -71,6 +71,14 @@ def review_items(protocol: Dict[str, Any], rounds: List[Dict[str, Any]], review:
             took = f" (about {s['duration_min']:g} min)" if isinstance(s.get("duration_min"), (int, float)) else ""
             add("check", "manual", f"Step {s.get('step')} is done by hand{took}",
                 f"{s.get('instruction')}. The robot waits for the operator (AHC asks them with request_manual_step).")
+        elif s.get("action") in ("incubate", "shake"):
+            settings = ", ".join(x for x in (
+                f"{s['temperature_c']:g} C" if isinstance(s.get("temperature_c"), (int, float)) else "",
+                f"{s['speed_rpm']:g} rpm" if isinstance(s.get("speed_rpm"), (int, float)) else "",
+                f"{s['duration_s'] / 60:g} min" if isinstance(s.get("duration_s"), (int, float)) else "") if x)
+            add("check", "device", f"Step {s.get('step')} runs on the heater-shaker: {s['action']} {s.get('labware')}"
+                + (f" ({settings})" if settings else ""),
+                f"{s.get('description') or ''}. Confirm it does what the SOP's step does (an oven, a vortexer).".lstrip(". "))
     for assumption in review.get("assumptions", []):
         add("check", "drafting", "Assumption made when drafting", assumption)
     for warning in ahc.get("differs_from_venus", []) if with_ahc else []:

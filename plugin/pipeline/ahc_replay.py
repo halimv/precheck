@@ -136,7 +136,7 @@ def _answer(result: Any) -> Tuple[bool, Any]:
 
 
 async def replay(protocol_path: Path, task: Path, ahc_mcp: str, layout_path: Optional[Path] = None,
-                 log=print) -> Dict[str, Any]:
+                 log=print, pace_s: float = 0.0) -> Dict[str, Any]:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
@@ -187,6 +187,8 @@ async def replay(protocol_path: Path, task: Path, ahc_mcp: str, layout_path: Opt
                 await confirm(await call("verify", {"check": "deck_matches_layout", "plan_step": 2}), "deck_matches_layout")
                 log(f"[ahc] deck loaded and checked; {len(calls)} steps to replay")
                 for ir_step, tool, args in calls:
+                    if pace_s:  # so a person watching AHC's dashboard can follow it
+                        await asyncio.sleep(pace_s)
                     answer = await call(tool, {**args, "plan_step": first + ir_step - 1}, ir_step)
                     if tool == "request_manual_step":
                         record["manual_steps"] += 1
@@ -212,10 +214,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--layout", default=None, help="the AHC layout (default: healed/<stem>.ahc_layout.yaml)")
     parser.add_argument("--ahc-mcp", default=str(Path(sys.executable).parent / "ahc-mcp"),
                         help="AHC's MCP server command (default: ahc-mcp next to this Python)")
+    parser.add_argument("--pace", type=float, default=0.0,
+                        help="seconds to wait before each step, to follow it on AHC's dashboard (default 0)")
     args = parser.parse_args(argv)
     try:
         record = asyncio.run(replay(Path(args.protocol), Path(args.task).resolve(), args.ahc_mcp,
-                                    Path(args.layout) if args.layout else None))
+                                    Path(args.layout) if args.layout else None, pace_s=args.pace))
     except NotForAHC as e:
         print(f"Not replayed: {e}", file=sys.stderr)
         return 2

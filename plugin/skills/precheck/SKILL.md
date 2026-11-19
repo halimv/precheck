@@ -6,9 +6,10 @@ description: Turn a liquid-handling protocol (a PDF, a text file, or a descripti
 # precheck
 
 precheck takes a protocol and returns one that passes on a model of the lab's own instrument. It drafts the steps,
-chooses real labware from the lab's VENUS library, places it on the deck that is on the STARlet, runs the result on
-PyLabRobot's STAR model configured from the instrument's firmware file, and repairs what fails. Nothing is sent to a
-robot. A protocol that does not pass is never written as ready.
+chooses real labware (from PyLabRobot's catalog and devices by default, only what AHC accepts in AHC mode, or the lab's
+VENUS library), places it on a STAR deck, runs the result on PyLabRobot's STAR model configured from the
+instrument's firmware file, and repairs what fails. Nothing is sent to a robot. A protocol that does not pass is never
+written as ready.
 
 The command is `precheck` (the launcher in this plugin's `bin/`; `precheck --root` prints the precheck folder that
 every relative path in its output is inside).
@@ -43,13 +44,26 @@ precheck "<path to a PDF or text file, or the protocol text itself>" --yes
 - Ground truth defaults to the lab's files in `config/`. Only when the scientist names others:
   `--instrument <file>`, `--labware <VENUS Labware folder>`, `--deck <.lay>`.
 - `--model <name>` runs one model only; `--healer ollama` uses a local model.
+- **Where it runs** (`--target`), chosen by what the scientist wants next:
+  - `plr` (the default): **PreCheck alone**. Any labware PyLabRobot has a model of, and the devices PyLabRobot
+    simulates on the STAR's deck (a Hamilton Heater Shaker incubates, heats, shakes and vortexes a plate, so those
+    steps run on the robot instead of by hand). Not limited by AHC. Use it unless the scientist asks for AHC.
+  - `ahc`: **AHC mode**. Only the labware AHC's STARlet accepts, no devices, and the protocol is written only when
+    AHC's own layout loader would load its deck. Use it when the scientist wants every protocol to meet AHC's
+    constraints from the start.
+  - `lab`: the lab's own VENUS labware, on the deck that is on its STARlet.
+- When the scientist is ready to move a PreCheck-alone protocol to AHC's simulator: `precheck --to-ahc <files.ir>
+  --yes`. It revises the protocol onto AHC's labware (device steps become manual steps with the same settings), checks
+  it in AHC mode, and saves it as the next version (`_r2`, ...). Show what changed (the output lists it).
 
 To see the same results in the web pages, run `precheck --ui` in the task folder (the Runs page lists every check).
 
-The output ends with the result. There are two outcomes:
+The output ends with the result:
 
-- **PASSED: ready for AHC.** The last line names the report: `Report (review, suggestions, files): <path>_report.json`.
-  Read that file; it holds everything in step 2.
+- **PASSED: ready (PreCheck alone ...)** or **PASSED: ready for AHC (AHC mode ...)**. The last line names the report:
+  `Report (review, suggestions, files): <path>_report.json`. Read that file; it holds everything in step 2.
+- **Not written: AHC mode, and AHC would not load this deck.** It passed, but AHC's loader refused the deck with the
+  reason it gives. Nothing was written to `healed/`; show the scientist AHC's message.
 - **Not written: the plan does not do what the SOP says.** It passed the simulator but lost an SOP volume or number.
   Nothing was written to `healed/`; show the scientist the listed differences.
 - **NOT READY: did not pass the simulator.** Nothing was written to `healed/`. Show the scientist the summary
@@ -76,9 +90,13 @@ From the report, briefly and in this order:
 6. **Manual steps** (`manual_steps`): the steps the operator does by hand because the robot cannot (centrifuge,
    vortex, incubate off deck), each with its instruction, labware, time and the wells it empties. Ask the scientist
    to check each instruction: the robot waits for it during the run, so it must be exact.
-7. **Suggestions** (`suggestions`): numbered, title then detail. They are improvements, not errors.
-8. **AHC** (`ahc`): whether the whole deck is on the AHC layout (`not_on_layout` empty), and where AHC's labware model
-   differs from VENUS (`differs_from_venus`).
+7. **Device steps** (`device_steps`): the steps a device does in the simulation (incubate or shake on a Hamilton
+   Heater Shaker), with temperature, speed and time. Say what each stands in for (a hybridization oven, a vortexer).
+8. **Suggestions** (`suggestions`): numbered, title then detail. They are improvements, not errors.
+9. **AHC** (`ahc`): for PreCheck alone, how many items AHC would not load (`not_on_layout`), which `--to-ahc` changes;
+   in AHC mode, AHC's loader's verdict (`loader`); and where AHC's labware model differs from VENUS
+   (`differs_from_venus`).
+10. **Cost** (`cost_usd`): what the models were paid for this protocol (requirements and drafting, repairs).
 
 To let them watch the assay in PyLabRobot's 3D viewer, run it in the background and give them the address it prints:
 
@@ -91,6 +109,8 @@ precheck --protocol <files.ir> --visualize
 Before the scientist decides, run the accepted protocol on AHC in simulate mode, using the AHC `lab-hardware`
 skill. Simulate mode only: never a real robot in this step.
 
+0. A PreCheck-alone protocol (target `plr`) is first moved to AHC: `precheck --to-ahc <files.ir> --yes`, and the
+   steps below use that version's files. An AHC-mode protocol goes as it is.
 1. Copy `<files.ahc_layout>` into the task folder's `.ahc/layouts/` (the precheck folder has its own `.ahc/`).
 2. Set up a simulated STARlet (`configure_devices`, simulation), and have the scientist confirm the configuration.
 3. Load the layout, run the deck check, then the protocol's steps from `<files.ir>` as AHC calls, one plate column at
@@ -100,6 +120,10 @@ skill. Simulate mode only: never a real robot in this step.
    scientist approves it once the step is done (in simulation they confirm they would do it).
 4. Report what AHC accepted and what it refused, with AHC's own messages. A refusal is a finding: say so, and do not
    edit the protocol to get past it. Send the refusal back to the scientist as a change to make (step 4).
+
+For an unattended check (no scientist at hand to confirm, e.g. a batch of protocols), the same run can be made with
+no model in the loop: `<AHC's python> <precheck root>/pipeline/ahc_replay.py <files.ir> --task <task folder>` replays
+every step through AHC's tools and records the person's verdicts as "no person". Say that it was unattended.
 
 ## 4. Ask for improvements, and revise
 
