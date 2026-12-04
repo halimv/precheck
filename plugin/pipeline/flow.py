@@ -16,7 +16,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from pipeline import fidelity, outcomes, signoff, summary
+from pipeline import fidelity, outcomes, signoff, summary, trace
 from pipeline.ahc_export import load_ahc_types, to_ahc_layout, write_layout
 from pipeline.deck import DEFAULT_DECK
 from pipeline.deck_view import deck_view
@@ -144,6 +144,8 @@ def finish(protocol: Dict[str, Any], deck_config: Dict[str, Any], stem: str, rou
                      "scope": protocol.get("requirements_scope"), "outside_run": protocol.get("outside_run") or []},
         "outcomes": {k: outcome[k] for k in ("counts", "results", "errors")},
         "signoff": signoff.summary(protocol),
+        # each SOP requirement to the operations, IR steps and script lines that carry it out (pipeline/trace.py)
+        "trace": trace.trace(protocol, deck_config),
     }
     report["needs_review"] = summary.review_items(protocol, rounds, report["review"], report["suggestions"], report["ahc"],
                                                   deck_path=deck_path, passed=True, fidelity=report["fidelity"],

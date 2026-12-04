@@ -23,6 +23,7 @@ revise() takes a scientist's change request for a healed IR: Claude gets the pro
 current plan and the request, and the revised plan goes through the same checks as a first draft.
 """
 
+import copy
 import datetime
 import json
 import os
@@ -102,6 +103,9 @@ holding that volume). A different sample per row goes in a column of a separate 
 8 channels draw their own sample at once. Pre-fill only such samples, never the wells the steps dispense into, and \
 never a reagent that is the same for every well (a diluent): that stays in a reservoir and the robot pipettes it. Load at least what is drawn plus {well_min:g} uL per well. A well should \
 keep {well_min:g} uL or more and stay below its capacity.
+- A dilution series made in separate tubes or troughs (each stage dilutes the one before): add "outputs" to the \
+plan, listing every stage's labware in order (e.g. "outputs": ["dil_1", "dil_2", "dil_3"]), so the review shows the whole \
+series and not only the last tube. In a plate the stages are its columns and nothing needs listing.
 - Use the protocol's volumes exactly; never scale them. Each sample gets what the protocol says it gets. When a \
 volume does not fit, change the hardware, not the experiment: a deep-well plate or tubes that hold it, larger tips, or \
 several aspirate/dispense cycles that add up to it. If the robot cannot do an addition at that volume, it is a manual step \
@@ -735,7 +739,8 @@ def revise(
         raise DraftError("The change request is empty.")
     source = current.get("source") or {"name": current_name, "text": ""}
     history = current.get("revisions", [])
-    hidden = ("source", "revisions", "deck_config", "requirements", "requirements_scope")
+    # the scientist's decisions (pipeline/signoff.py) are not the drafter's to edit: carried over below, as they are
+    hidden = ("source", "revisions", "deck_config", "requirements", "requirements_scope", "signoff")
     plan_only = {k: v for k, v in current.items() if k not in hidden}
     by_ops = isinstance(current.get("operations"), list) and bool(current["operations"])
     if by_ops:  # the operations are the plan; the steps and their expectations are made from them again
@@ -762,4 +767,6 @@ def revise(
             if requirements else None)
     plan = normalize(plan, source, deck_file, kept)
     plan["revisions"] = history + [{"note": note, "from": current_name}]
+    if current.get("signoff"):  # an approved value the revision changed holds it back (pipeline/flow.py)
+        plan["signoff"] = copy.deepcopy(current["signoff"])
     return _save(plan, resolution, replies, cost, drafts_dir, decks_dir, stem or _stem(plan), deck_rounds)

@@ -39,7 +39,8 @@ from pylabrobot.resources import set_tip_tracking, set_volume_tracking
 from pipeline import deck as deck_module
 from pipeline.deck import build_deck, machines
 from pipeline.instrument import firmware_configuration
-from pipeline.pipetting import close_device, mounted_channels, open_device, return_tips
+from pipeline.pipetting import (close_device, compiled_names, mounted_channels, open_device, return_tips,
+                                set_manual_handler)
 from pipeline.stage2_compiler import DEVICE_ACTIONS, translate_step, venus_troughs
 
 BACKENDS = ("star", "chatterbox")
@@ -54,7 +55,7 @@ def _step_coroutine(step: Dict[str, Any], kinds: Dict[str, str], troughs: frozen
     """Compile one IR step into `async def _step(lh, res)` with the stage-2 translation."""
     body = translate_step(step, kinds, troughs)
     src = "async def _step(lh, res):\n" + "\n".join("    " + line for line in body.splitlines())
-    namespace: Dict[str, Any] = {"heater_shaker": deck_module.heater_shaker, "reach": deck_module.reach}
+    namespace: Dict[str, Any] = {**compiled_names(), "heater_shaker": deck_module.heater_shaker, "reach": deck_module.reach}
     exec(compile(src, f"<step {step.get('step')}>", "exec"), namespace)
     return namespace["_step"]
 
@@ -72,6 +73,24 @@ def tip_check_steps(protocol: Dict[str, Any], deck_config: Dict[str, Any]) -> Li
     return steps
 
 
+def heater_shaker_by_hand(step: Dict[str, Any]) -> Dict[str, Any]:
+    """A shake or incubate step as the manual step the operator does at the heater-shaker (the STAR backend cannot
+    drive it yet): what to set and how long, the SOP's own wording kept. Everything else about the step is kept."""
+    settings = []
+    if step.get("temperature_c") is not None:
+        settings.append(f"{step['temperature_c']:g} °C")
+    if step.get("speed_rpm") is not None and (step["action"] == "shake" or step.get("temperature_c") is not None):
+        settings.append(f"{step['speed_rpm']:g} rpm")
+    seconds = float(step.get("duration_s") or 0)
+    held = f"{seconds / 60:g} min" if seconds >= 120 and seconds % 60 == 0 else f"{seconds:g} s"
+    what = ", ".join(settings) or "room temperature, no shaking"
+    return {"step": step["step"], "action": "manual", "labware": step.get("labware"), "volume_ul": 0,
+            "channels": step.get("channels", [0]), "sop": step.get("sop"),
+            "instruction": f"On the heater-shaker holding {step.get('labware')}: {what} for {held}. "
+                           f"({step.get('description', step['action'])}) Leave the plate where it is.",
+            "duration_min": round(seconds / 60, 2), "description": step.get("description", "")}
+
+
 class HardwareExecutor:
     """Runs a passing protocol. `on_event(kind, data)` receives "status", "step", "step_done",
     "done", "aborted" and "error"."""
@@ -84,18 +103,39 @@ class HardwareExecutor:
         self.backend = backend
         self.emit = on_event or (lambda kind, data: print(f"[stage 5] {kind}: {data}"))
         self._abort = threading.Event()
+        self._manual_done = threading.Event()  # set by confirm_manual(): the operator did the step the robot waits on
+        self._manual_waiting = False
 
     def abort(self) -> None:
         """Stop before the next step starts. The step in progress finishes; tips stay mounted."""
         self._abort.set()
 
+    def confirm_manual(self) -> bool:
+        """The operator did the manual step the robot is waiting on. False when it is waiting on nothing."""
+        if not self._manual_waiting:
+            return False
+        self._manual_done.set()
+        return True
+
+    async def _ask_operator(self, instruction: str) -> None:
+        """The manual-step handler of a run on the robot: tell the page, then wait for confirm_manual (or an abort,
+        which the next step boundary acts on). A rehearsal does not wait: nobody is at a simulated deck."""
+        self._manual_done.clear()
+        waiting = self.backend == "star"
+        self.emit("manual", {"instruction": instruction, "waiting": waiting})
+        if not waiting:
+            return
+        self._manual_waiting = True
+        try:
+            while not self._manual_done.is_set() and not self._abort.is_set():
+                await asyncio.sleep(0.2)
+        finally:
+            self._manual_waiting = False
+        self.emit("manual_done", {"instruction": instruction, "confirmed": self._manual_done.is_set()})
+
     def check_supported(self, protocol: Dict[str, Any]) -> None:
-        if self.backend == "star" and any(s.get("action") in DEVICE_ACTIONS for s in protocol["steps"]):
-            raise ExecutionError("Heater-shaker steps are only simulated so far; the STAR backend cannot run them yet.")
-        if self.backend == "star" and any(s.get("action") == "manual" for s in protocol["steps"]):
-            raise ExecutionError("This protocol has manual steps the operator does by hand, and this page cannot pause "
-                                 "the robot for them. Run it with AHC (each one is a request_manual_step) or with the "
-                                 "standalone script (python <script> --backend star asks at the terminal).")
+        """Nothing is refused now: manual steps wait for the operator, and on the STAR backend the heater-shaker's
+        steps become manual ones (see heater_shaker_by_hand). Kept so the page and the Pi call one interface."""
 
     def run(self, protocol: Dict[str, Any], mode: str = "full") -> Dict[str, Any]:
         return asyncio.run(self._run(protocol, mode))
@@ -105,11 +145,17 @@ class HardwareExecutor:
             raise ValueError(f"mode must be one of {MODES}")
         self.check_supported(protocol)
         steps = protocol["steps"] if mode == "full" else tip_check_steps(protocol, self.deck_config)
+        by_hand = [s for s in steps if self.backend == "star" and s.get("action") in DEVICE_ACTIONS]
+        if by_hand:  # the STAR backend cannot drive the heater-shaker yet: its steps become manual ones
+            steps = [heater_shaker_by_hand(s) if s in by_hand else s for s in steps]
+            self.emit("by_hand", {"steps": [{"step": s["step"], "instruction": heater_shaker_by_hand(s)["instruction"]}
+                                            for s in by_hand]})
         kinds = {lid: spec["kind"] for lid, spec in self.deck_config["labware"].items()}
         compiled = [None if s["action"] == "return_tips" else _step_coroutine(s, kinds, venus_troughs(self.deck_config)) for s in steps]
 
         set_tip_tracking(True)
         set_volume_tracking(True)
+        set_manual_handler(self._ask_operator)
         deck, res = build_deck(self.deck_config, protocol.get("initial_volumes_ul"))
         lh = None
         started = time.time()
@@ -144,6 +190,7 @@ class HardwareExecutor:
                                 "message": f"{type(e).__name__}: {e}"})
             return {"status": "ERROR", "steps_done": done, "error": str(e)}
         finally:
+            set_manual_handler(None)
             for machine in machines(res):
                 await machine.stop()
             if lh is not None:
@@ -228,8 +275,11 @@ def serve(lock: str) -> int:
 
     def watch() -> None:
         for line in lines:
-            if line.strip() and json.loads(line).get("abort"):
+            message = json.loads(line) if line.strip() else {}
+            if message.get("abort"):
                 executor.abort()
+            elif message.get("confirm_manual"):
+                executor.confirm_manual()
         executor.abort()  # stdin closed: nobody is watching this run any more
 
     threading.Thread(target=watch, daemon=True).start()

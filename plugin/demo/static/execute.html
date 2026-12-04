@@ -21,6 +21,7 @@
           <select id="healed"></select>
           <small id="healed-note" class="note"></small>
         </label>
+        <label class="radio"><input type="checkbox" id="show-older"> Show older versions</label>
         <dl class="kv" id="protocol-kv" hidden>
           <dt>Name</dt><dd id="p-name"></dd>
           <dt>Steps</dt><dd id="p-steps"></dd>
@@ -71,6 +72,7 @@
         </fieldset>
         <small id="run-note" class="note"></small>
         <button id="start" type="submit" class="primary" disabled>Start</button>
+        <button id="manual-done" type="button" class="primary" hidden>Manual step done</button>
         <button id="abort" type="button" class="danger" hidden data-tip="The step in progress finishes, then the run stops.">Abort</button>
       </form>
     </aside>
@@ -86,6 +88,13 @@
         <header><h3>This protocol's deck</h3><span id="target-chip" class="target-chip"></span>
           <span class="meta">Red: potential problem · Yellow: assumption · hover for photos</span></header>
         <div class="block" id="protocol-deck"></div>
+        <div class="block actions"><button id="watch3d" type="button" class="primary" data-tip="Replays the whole protocol, step by step, in PyLabRobot's 3D viewer in a new tab. Nothing moves on the instrument.">Watch in 3D</button>
+          <span id="watch-note" class="hint"></span></div>
+      </section>
+
+      <section class="card exec-section" id="handoff-card" hidden>
+        <header><h3>Hand off to AHC <button type="button" class="info" data-tip="AHC is optional: it adds a supervised run with error recovery and an on-site check that the deck matches these files." aria-label="AHC is optional: it adds a supervised run with error recovery and an on-site check that the deck matches these files.">i</button></h3></header>
+        <div class="block" id="handoff"></div>
       </section>
 
       <section class="card exec-section" id="output-card" hidden>

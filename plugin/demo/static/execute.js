@@ -168,6 +168,7 @@ async function loadProtocol(name) {
   if (d.deck_view) $("protocol-deck").replaceChildren(deckView(d.deck_view, { usedOnly: d.target === "lab" }));
   $("target-chip").className = `target-chip ${d.target || "lab"}`;
   $("target-chip").textContent = targetLabel(d.target);
+  renderHandoff(d);
   $("output-card").hidden = !d.outputs;
   if (d.outputs) {
     $("output-title").textContent = d.outputs.length ? `The output: ${d.outputs.map((o) => o.labware).join(", ")}` : "The output";
@@ -188,21 +189,83 @@ async function loadProtocol(name) {
   else setStatus("bad", "Blocked", d.gate.summary);
 }
 
-async function loadList() {
-  const items = await (await fetch("/api/healed")).json();
-  const select = $("healed");
-  if (!items.length) {
-    $("healed-note").textContent = "healed/ is empty. Run: python pipeline.py <protocol.pdf or text>";
+// AHC's own MCP calls that run this protocol in AHC's simulator, in order (the precheck `ahc_handoff` tool), loaded
+// when opened: what an agent driving AHC is told to call.
+function ahcCalls(name) {
+  const body = el("div", {}, el("p", { class: "hint", text: "Loading…" }));
+  const box = el("details", {}, el("summary", { text: "The AHC calls that run it" }), body);
+  box.addEventListener("toggle", async () => {
+    if (!box.open || box.dataset.loaded) return;
+    box.dataset.loaded = "1";
+    const res = await fetch(`/api/healed/${encodeURIComponent(name)}/ahc-handoff`);
+    const h = await res.json();
+    if (!res.ok) { body.replaceChildren(el("p", { class: "flag", text: h.error || res.statusText })); return; }
+    body.replaceChildren(
+      el("p", { class: "hint", text: `${h.ahc_calls} calls, ${h.manual_steps} manual step(s), ending with AHC's check of ${h.expected_wells} well volume(s). ${h.before}` }),
+      el("ol", { class: "fixes" }, ...h.sequence.map((c) => el("li", {}, el("span", { class: "mono", text: c.tool }),
+        c.ir_step != null ? el("span", { class: "muted", text: `  IR step ${c.ir_step}` }) : null,
+        el("details", {}, el("summary", { text: "arguments" }), el("pre", { text: JSON.stringify(c.args, null, 1) }))))),
+      el("ul", { class: "fixes" }, ...h.rules.map((r) => el("li", { class: "muted", text: r }))));
+  });
+  return box;
+}
+
+// The Check page's hand-off, kept here so it is still reachable after the deck setup has been looked at.
+function renderHandoff(d) {
+  $("handoff-card").hidden = false;
+  const block = $("handoff");
+  block.replaceChildren(el("p", {}, el("span", { class: "mono", text: d.ahc_layout }),
+    el("span", { class: "muted", text: "  the AHC layout saved with this protocol" })));
+  if (d.target === "ahc") {
+    block.append(el("p", { class: "note", text: "This protocol is already on AHC's labware: give AHC the layout above and this protocol's file." }));
+    block.append(ahcCalls(d.name));
     return;
   }
-  for (const p of items) {
-    const when = new Date(p.modified * 1000).toLocaleString();
-    const revision = p.name.match(/_r(\d+)$/);
-    const label = `${p.protocol_name}${revision ? ` (revision ${revision[1]})` : ""}`;
-    select.append(el("option", { value: p.name, text: `${label} · ${p.step_count} steps · ${when}` }));
-  }
+  const go = el("button", { type: "button", class: "secondary", text: "Move it to AHC" });
+  const note = el("span", { class: "hint" });
+  go.addEventListener("click", async () => {
+    go.disabled = true;
+    note.textContent = "Starting…";
+    const res = await fetch(`/api/healed/${encodeURIComponent(d.name)}/to-ahc`, { method: "POST" });
+    const body = await res.json();
+    if (!res.ok) { go.disabled = false; note.textContent = body.error || res.statusText; return; }
+    location.href = `/?run=${body.run_id}`;  // the Check page follows the revision
+  });
+  block.append(el("p", { class: "note" },
+    "Moving it to AHC revises it onto the labware AHC accepts (device steps become manual steps), checks it in AHC mode, and saves it as the next version. ",
+    go, note));
+}
+
+async function loadList() {
   const asked = new URLSearchParams(location.search).get("protocol");  // the Check page links here by name
+  const select = $("healed");
+  const fill = async (all) => {
+    const items = await (await fetch(all ? "/api/healed?all=1" : "/api/healed")).json();
+    select.replaceChildren();
+    if (!items.length) {
+      $("healed-note").textContent = "healed/ is empty. Run: python pipeline.py <protocol.pdf or text>";
+      return items;
+    }
+    for (const p of items) {
+      const when = new Date(p.modified * 1000).toLocaleString();
+      const revision = p.name.match(/_r(\d+)$/);
+      const label = `${p.protocol_name}${revision ? ` (revision ${revision[1]})` : ""}${p.superseded ? " · superseded" : ""}`;
+      select.append(el("option", { value: p.name, text: `${label} · ${p.step_count} steps · ${when}` }));
+    }
+    return items;
+  };
+  let items = await fill(false);
+  if (!items.length) return;
+  // a link to an older version (or a superseded one) still opens it, listed with the older ones
+  if (asked && !items.some((p) => p.name === asked)) items = await fill(true);
   if (asked && items.some((p) => p.name === asked)) select.value = asked;
+  const older = $("show-older");
+  older.addEventListener("change", async () => {
+    const keep = select.value;
+    const all = await fill(older.checked);
+    if (all.some((p) => p.name === keep)) select.value = keep;
+    else loadProtocol(select.value);
+  });
   select.addEventListener("change", () => loadProtocol(select.value));
   loadProtocol(select.value);
 }
@@ -332,6 +395,7 @@ function finishExecution() {
   state.source = null;
   state.exId = null;
   $("abort").hidden = true;
+  $("manual-done").hidden = true;
   updateStart();
 }
 
@@ -376,6 +440,21 @@ async function startExecution(event) {
     $("run-meta").textContent = `${s.step} of ${s.total} done`;
     logLine(`✓ ${$("run-current").textContent.replace(/^Step /, "")} (${s.seconds} s)`);
   });
+  on("by_hand", (b) => {
+    logLine(`${b.steps.length} heater-shaker step(s) are done by hand on the STARlet (the robot cannot drive the heater-shaker yet):`, "muted");
+    b.steps.forEach((h) => logLine(`Step ${h.step}: ${h.instruction}`, "muted"));
+  });
+  on("manual", (m) => {
+    logLine(`✋ Manual step: ${m.instruction}`);
+    if (!m.waiting) return;  // a rehearsal does not wait
+    $("run-current").textContent = `The robot is waiting for you: ${m.instruction}`;
+    setStatus("running", "Waiting for you", "Do this step by hand, then press “Manual step done”. The robot does nothing until you do.");
+    $("manual-done").hidden = false;
+  });
+  on("manual_done", (m) => {
+    $("manual-done").hidden = true;
+    if (m.confirmed) { logLine("✓ Manual step confirmed.", "muted"); setStatus("running", "Running", "Continuing."); }
+  });
   on("done", (d) => {
     $("run-current").textContent = `Finished: ${d.steps} steps in ${d.seconds} s.`;
     setStatus("ok", "Done", `${d.mode === "full" ? "Protocol" : "Tip check"} finished in ${d.seconds} s.`);
@@ -404,24 +483,32 @@ async function abortExecution() {
 
 $("run-form").addEventListener("submit", startExecution);
 $("abort").addEventListener("click", abortExecution);
-async function replayProtocol() {
+$("manual-done").addEventListener("click", async () => {
+  if (!state.exId) return;
+  $("manual-done").disabled = true;
+  try { await fetch(`/api/executions/${state.exId}/manual-done`, { method: "POST" }); }
+  finally { $("manual-done").disabled = false; }
+});
+async function replayProtocol(event) {
   if (!state.detail) return;
+  const noteEl = event && event.currentTarget.id === "watch3d" ? $("watch-note") : $("deck-note");
   const tab = window.open("", "_blank");
-  $("deck-note").textContent = "Relaunching the 3D viewer and replaying the protocol…";
+  noteEl.textContent = "Relaunching the 3D viewer and replaying the protocol…";
   try {
     const res = await fetch(`/api/healed/${encodeURIComponent(state.detail.name)}/replay`, { method: "POST" });
     const body = await res.json();
     if (!res.ok) throw new Error(body.error || res.statusText);
     if (tab) tab.location.href = body.url; else window.open(body.url, "_blank");
-    $("deck-note").textContent = `Replaying ${body.steps} steps in a new tab (about ${body.steps} s).`;
+    noteEl.textContent = `Replaying ${body.steps} steps in a new tab (about ${body.steps} s).`;
   } catch (err) {
     if (tab) tab.close();
-    $("deck-note").textContent = `Could not replay: ${err.message}`;
+    noteEl.textContent = `Could not replay: ${err.message}`;
   }
 }
 
 $("open-deck").addEventListener("click", openDeck);
 $("replay").addEventListener("click", replayProtocol);
+$("watch3d").addEventListener("click", replayProtocol);
 $("lay-file").addEventListener("change", uploadLayout);
 $("pi-refresh").addEventListener("click", () => loadRemote());
 $("pi-sync").addEventListener("click", () => loadRemote("/api/remote/sync", { method: "POST" }));

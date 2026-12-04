@@ -124,6 +124,11 @@ class RemoteExecutor:
         self._abort.set()
         self._send({"abort": True})
 
+    def confirm_manual(self) -> bool:
+        """The operator did the manual step the Pi's run waits on."""
+        self._send({"confirm_manual": True})
+        return True
+
     def _send(self, message: Dict[str, Any]) -> None:
         with self._io:
             if self._proc and self._proc.stdin and not self._proc.stdin.closed:

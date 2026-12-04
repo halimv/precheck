@@ -234,9 +234,11 @@ CLAUDE_LADDER = ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5")
 def heal_with_ladder(protocol: Dict[str, Any], deck_config: Dict[str, Any], work_dir: str, max_rounds: int,
                      models: Sequence[str] = CLAUDE_LADDER, healer: str = "claude", feedback_mode: str = "translated",
                      escalate_after: Optional[int] = None,
-                     on_tier: Optional[Callable[[Dict[str, Any]], None]] = None) -> Tuple["HealResult", List[Dict[str, Any]]]:
+                     on_tier: Optional[Callable[[Dict[str, Any]], None]] = None,
+                     on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None) -> Tuple["HealResult", List[Dict[str, Any]]]:
     """Repair with each model in turn, `max_rounds` rounds each, until one passes. Returns the last result and one
-    entry per model tried: {"model", "status", "rounds"}. `on_tier` is called as each model finishes."""
+    entry per model tried: {"model", "status", "rounds"}. `on_tier` is called as each model finishes; `on_event` gets
+    each round's progress events (the same ones `SelfHealer.heal` emits)."""
     current = copy.deepcopy(protocol)
     tiers: List[Dict[str, Any]] = []
     result = None
@@ -244,7 +246,8 @@ def heal_with_ladder(protocol: Dict[str, Any], deck_config: Dict[str, Any], work
         backend = make_backend(healer, model)
         healer_obj = SelfHealer(deck_config=deck_config, backend=backend, work_dir=work_dir,
                                 feedback_mode=feedback_mode)
-        result = healer_obj.heal(current, max_rounds=max_rounds, escalate_after=escalate_after, intent_of=protocol)
+        result = healer_obj.heal(current, max_rounds=max_rounds, escalate_after=escalate_after, intent_of=protocol,
+                                 on_event=on_event)
         # what this model was paid (the Claude CLI's total_cost_usd; a local model costs nothing)
         tier = {"model": model, "status": result.status, "rounds": result.rounds,
                 "cost_usd": round(float(getattr(backend, "cost_usd", 0.0) or 0.0), 6)}

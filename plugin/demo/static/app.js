@@ -64,9 +64,11 @@ async function loadSidebar() {
   const modelSelect = $("model");
   const group = (label, healer, names) => el("optgroup", { label },
     ...names.map((name) => el("option", { value: `${healer}:${name}`, text: name })));
-  modelSelect.append(group("Claude", "claude", models.claude.models));
+  // the default is the command line's: the Haiku -> Sonnet -> Opus ladder, sent as an empty model
+  modelSelect.append(el("option", { value: "claude:", text: "Ladder: Haiku, then Sonnet, then Opus (as the command line)" }));
+  modelSelect.append(group("Claude, one model", "claude", models.claude.models));
   if (models.ollama.models.length) modelSelect.append(group("Local (Ollama)", "ollama", models.ollama.models));
-  modelSelect.value = `claude:${models.claude.default}`;
+  modelSelect.value = "claude:";
   if (!models.claude.available) {
     $("model-note").textContent = models.ollama.available
       ? "The Claude CLI isn't installed: choose a local model. Describing a protocol needs Claude."
@@ -99,8 +101,13 @@ function onDraft(d) {
   if (d.operator_changes.length) {
     block.append(el("h4", { class: "lib-h4" }, "To place before the run"), el("ul", { class: "fixes" }, ...d.operator_changes.map((c) => el("li", { text: c }))));
   }
+  if ((d.operations || []).length) {
+    block.append(el("h4", { class: "lib-h4" }, "Written as assay operations", info("The plan as building blocks (a serial dilution, a distribute, a wash…). Each is expanded the same way every time into the IR steps listed, with the expectations it guarantees.")),
+      table(["", "Operation", "IR steps", "SOP"], d.operations.map((o) => [o.id, o.op,
+        (o.ir_steps || []).length ? `${o.ir_steps[0]}–${o.ir_steps[o.ir_steps.length - 1]}` : "", [].concat(o.sop || []).join(", ")])));
+  }
   if (d.assumptions.length) {
-    block.append(el("details", {}, el("summary", { text: `${d.assumptions.length} assumptions Claude made` }),
+    block.append(el("details", {}, el("summary", { text: `${d.assumptions.length} assumptions Claude made (answer them on the result)` }),
       el("ul", { class: "fixes" }, ...d.assumptions.map((a) => el("li", { text: a })))));
   }
 }
@@ -296,6 +303,113 @@ function reviewBlock(report) {
   return block;
 }
 
+// What the protocol was checked against beyond the simulator: the SOP's requirements (pipeline/fidelity.py), what
+// each well holds at the end (pipeline/outcomes.py) and the scientist's decisions (pipeline/signoff.py).
+function sopBlock(report) {
+  const fid = report.fidelity || {};
+  const out = report.outcomes || {};
+  const sign = report.signoff || {};
+  if (!fid.checked && !(out.results || []).length) return null;
+  const block = el("div", { class: "block" },
+    el("h4", {}, "Checked against the SOP", info("Two things hold a protocol back: an SOP addition volume that was scaled, and a well that ends with the wrong contents (an expectation that fails). Anything else that differs from the SOP is listed below for you to compare: it did not stop the protocol.")));
+
+  const counts = out.counts || {};
+  const total = (counts.pass || 0) + (counts.fail || 0) + (counts.error || 0);
+  if (total) {
+    const bad = (out.results || []).filter((x) => x.status !== "pass");
+    block.append(el("p", {}, bad.length
+      ? el("span", { class: "flag", text: `Outcomes: ${bad.length} of ${total} expectations not met. ` })
+      : el("span", { class: "ok-text", text: `Outcomes: all ${total} expectations met. ` }),
+      el("span", { class: "muted", text: "Each well's contents and volume at the end, traced through every step." })));
+  }
+  const rows = fid.requirements || [];
+  if (fid.checked) {
+    const robot = rows.filter((x) => (x.how || "").startsWith("on the robot")).length;
+    const hand = rows.filter((x) => x.how === "by hand").length;
+    block.append(el("p", { text: `${rows.length} requirements read from the SOP: ${robot} on the robot, ${hand} by hand${rows.length - robot - hand ? `, ${rows.length - robot - hand} other` : ""}.` }));
+  }
+  const advisories = fid.advisories || [];
+  if (advisories.length) {
+    block.append(el("p", { class: "note", text: `${advisories.length} thing(s) to compare with the SOP (they did not hold it back):` }),
+      el("ul", { class: "fixes" }, ...advisories.map((a) => el("li", { text: a }))));
+  }
+  if ((sign.open || []).length || (sign.approved || []).length || (sign.broken || []).length) {
+    block.append(decisionsView(report.name, sign));
+  }
+  if (rows.length) {
+    // the trace (pipeline/trace.py) adds the operations and the script lines behind each requirement
+    const traced = Object.fromEntries(((report.trace || {}).requirements || []).map((t) => [t.id, t]));
+    block.append(el("details", {}, el("summary", { text: "Every requirement and how the plan does it" }),
+      table(["Requirement", "How", "Steps", "Operations", "Script lines", "µL per sample", "The SOP says"], rows.map((x) => {
+        const t = traced[x.id] || {};
+        return [x.requirement, x.how,
+          (x.steps || []).length ? `${x.steps[0]}${x.steps.length > 1 ? `–${x.steps[x.steps.length - 1]}` : ""}` : "",
+          (t.operations || []).join(", "), el("span", { class: "mono", text: (t.script_lines || []).join(", ") }),
+          (x.per_sample_ul || []).join(", "), el("span", { class: "muted", text: x.quote || "" })];
+      })),
+      el("p", { class: "hint", text: `Script lines are in ${report.files.script}.` })));
+    const untraced = (report.trace || {}).untraced_steps || [];
+    if (untraced.length) {
+      block.append(el("details", {}, el("summary", { text: `${untraced.length} step(s) move liquid with no SOP requirement behind them` }),
+        el("ul", { class: "fixes" }, ...untraced.map((u) => el("li", { text: `Step ${u.step}: ${u.description || u.action}` })))));
+    }
+  }
+  if (total) {
+    block.append(el("details", {}, el("summary", { text: "Every expectation" }),
+      table(["", "Where", "Expected", "Found", "Why"], (out.results || []).map((x) => [
+        el("span", { class: x.status === "pass" ? "ok-text" : "flag", text: x.status }), Array.isArray(x.where) ? x.where.join(", ") : x.where,
+        x.expected == null ? "" : fmt(x.expected), x.actual == null ? (x.error || "") : fmt(x.actual), x.why || ""]))));
+  }
+  return block;
+}
+
+// The questions the plan left to the scientist (pipeline/signoff.py). Each is answered in their own words; an
+// approved answer is saved in the healed protocol, and no repair or revision may change what it binds.
+function decisionsView(name, sign) {
+  const box = el("div", {});
+  const render = (sg) => {
+    const open = sg.open || [], approved = sg.approved || [], broken = sg.broken || [];
+    const items = [];
+    for (const b of broken) items.push(el("li", {}, el("span", { class: "flag", text: "Changed since approved: " }), b));
+    for (const s of open) {
+      const words = el("textarea", { rows: "1", placeholder: "Your answer, in your words", "aria-label": `Answer to ${s.id}` });
+      const choice = (s.options || []).length
+        ? el("select", { "aria-label": `Choice for ${s.id}` }, el("option", { value: "", text: "Choose…" }), ...s.options.map((o) => el("option", { value: o, text: o })))
+        : null;
+      const go = el("button", { type: "button", class: "secondary", text: "Approve" });
+      const note = el("span", { class: "hint" });
+      go.addEventListener("click", () => send({ action: "approve", id: s.id, words: words.value, choice: choice ? choice.value : null }, go, note));
+      items.push(el("li", {}, el("span", { class: "note", text: `${s.id} open: ` }), s.question || "",
+        (s.binds || []).length ? el("span", { class: "muted", text: `  (holds ${s.binds.join(", ")}${s.binds_guessed ? ", guessed" : ""})` }) : null,
+        el("div", { class: "revise" }, ...(choice ? [choice] : []), words, go), note));
+    }
+    for (const s of approved) {
+      const go = el("button", { type: "button", class: "secondary", text: "Reopen" });
+      const note = el("span", { class: "hint" });
+      go.addEventListener("click", () => {
+        const words = prompt(`Why reopen ${s.id}? Your words are kept with it.`);
+        if (words) send({ action: "reopen", id: s.id, words }, go, note);
+      });
+      items.push(el("li", {}, el("span", { class: "ok-text", text: `${s.id} approved: ` }),
+        `${s.question || ""}${s.choice ? ` → ${s.choice}` : ""} "${s.words}" `, go, note));
+    }
+    box.replaceChildren(
+      el("h4", {}, "Your decisions", info("Questions the plan left to you, including the assumptions Claude made. Approve each in your own words: the answer is saved with the protocol, and no repair or revision may change what it holds. Reopen one to allow a change.")),
+      el("p", { class: "hint", text: `${open.length} open, ${approved.length} approved${broken.length ? `, ${broken.length} changed since approved` : ""}.` }),
+      items.length > 4 && !open.length ? el("details", {}, el("summary", { text: "Show" }), el("ul", { class: "fixes" }, ...items)) : el("ul", { class: "fixes" }, ...items));
+  };
+  const send = async (body, button, note) => {
+    if (!(body.words || "").trim()) { note.textContent = "Write your answer: it is kept in your words."; return; }
+    button.disabled = true;
+    const res = await fetch(`/api/healed/${encodeURIComponent(name)}/signoff`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const reply = await res.json();
+    if (!res.ok) { button.disabled = false; note.textContent = reply.error || res.statusText; return; }
+    render(reply);
+  };
+  render(sign);
+  return box;
+}
+
 function improveBlock(report, runId) {
   const hints = report.suggestions;
   const block = el("div", { class: "block" },
@@ -371,6 +485,12 @@ function handOffBlock(report) {
   return block;
 }
 
+function costText(cost) {
+  if (!cost || !cost.total) return "";
+  const parts = Object.entries(cost).filter(([k, v]) => k !== "total" && v).map(([k, v]) => `${k} $${Number(v).toFixed(2)}`);
+  return ` · $${Number(cost.total).toFixed(2)} (${parts.join(", ")})`;
+}
+
 function onDone(done) {
   const healed = done.status === "HEALED";
   const passing = healed || done.status === "ALREADY_PASSING";
@@ -383,7 +503,7 @@ function onDone(done) {
   const card = el("section", { class: "card result-card" },
     el("header", {}, el("h3", { text: titles[done.status] || done.status }),
       passing ? el("span", { class: `target-chip ${done.report.target || "lab"}`, text: targetLabel(done.report.target) }) : null,
-      el("span", { class: "meta", text: passing ? `${done.step_count} steps · checked on ${done.report.simulated_on}` : "" })));
+      el("span", { class: "meta", text: passing ? `${done.step_count} steps · checked on ${done.report.simulated_on}${costText(done.report.cost_usd)}` : "" })));
 
   if (passing) {
     const note = el("span", { class: "hint" });
@@ -395,7 +515,7 @@ function onDone(done) {
     const download = el("a", { href: `/api/runs/${runId}/healed.json` },
       el("button", { type: "button", text: "Download", "data-tip": "The passing protocol as JSON." }));
     card.append(el("div", { class: "block" }, el("div", { class: "actions", style: "margin-top:0" }, watch, run, download, note)));
-    card.append(...[outputBlock(done.report), deckBlock(done.report), reviewBlock(done.report),
+    card.append(...[outputBlock(done.report), deckBlock(done.report), sopBlock(done.report), reviewBlock(done.report),
       improveBlock(done.report, runId), handOffBlock(done.report)].filter(Boolean));
     const changes = [["Repairs made", done.diff], ["Changes from the previous version", done.revision_diff]].filter(([, d]) => d);
     if (changes.length) {
@@ -491,3 +611,7 @@ async function startRun(event) {
 
 $("run-form").addEventListener("submit", startRun);
 loadSidebar();
+{ // the Execute page's hand-off sends the person here to watch the revision it started
+  const started = new URLSearchParams(location.search).get("run");
+  if (started) { $("empty").hidden = true; follow(started); }
+}

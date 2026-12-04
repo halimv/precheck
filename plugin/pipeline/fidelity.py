@@ -40,7 +40,9 @@ ROWS = "ABCDEFGH"
 KINDS = ("addition", "step")
 _TO_UL = {"nl": 0.001, "ul": 1.0, "ml": 1000.0, "l": 1_000_000.0}
 _QUANTITY = re.compile(r"(\d{1,3}(?:,\d{3})+(?!\d)|\d+(?:[.,]\d+)?)\s*(nl|ul|ml|l)\b")
-_NUMBER = re.compile(r"\d{1,3}(?:,\d{3})+(?!\d)|\d+(?:[.,]\d+)?")  # "20,000" is twenty thousand, "0,5" one half
+# "20,000" is twenty thousand, "0,5" one half. A minus sign counts when it starts a number ("at -80 °C"), not when it
+# joins two (the dash in "10-100" is a range).
+_NUMBER = re.compile(r"(?:(?<![\w.,])[-−])?(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+(?:[.,]\d+)?)")
 # Words that name no reagent in particular, so "Buffer ATL" is not matched by "Buffer AL".
 _GENERIC = {"buffer", "solution", "reagent", "the", "of", "and", "a", "an", "molecular", "biology", "grade", "sterile",
             "stock", "fresh", "kit", "100", "per", "sample", "each", "in", "to", "for", "with", "mix", "mixture"}
@@ -57,7 +59,9 @@ def _alnum(text: str) -> str:
 
 
 def _num(n: str) -> float:
-    return float(n.replace(",", "") if re.fullmatch(r"\d{1,3}(?:,\d{3})+", n) else n.replace(",", "."))
+    sign = -1.0 if n[:1] in ("-", "−") else 1.0
+    body = n.lstrip("-−")
+    return sign * float(body.replace(",", "") if re.fullmatch(r"\d{1,3}(?:,\d{3})+", body) else body.replace(",", "."))
 
 
 def _numbers(text: str) -> List[float]:

@@ -22,6 +22,7 @@ import asyncio
 import copy
 import io
 import json
+import re
 import sys
 import threading
 import time
@@ -38,13 +39,13 @@ ROOT = Path(__file__).resolve().parent.parent  # the plugin: the code and the la
 sys.path.insert(0, str(ROOT))
 
 from pipeline import diagnostics, proposals  # noqa: E402
-from pipeline import library_view, runs, summary  # noqa: E402
+from pipeline import library_view, runs, signoff, summary, tools  # noqa: E402
 from pipeline.deck import DEFAULT_DECK, INSTRUMENT_DECK, DeckError, deck_config_for, load_deck_config  # noqa: E402
 from pipeline.instrument import load_instrument, real_deck_layout  # noqa: E402
 from pipeline.remote import RemoteExecutor, load_remote, refusal, remote_status  # noqa: E402
 from pipeline.remote import sync as sync_remote  # noqa: E402
-from pipeline.flow import finish, next_stem  # noqa: E402
-from pipeline.self_heal import CLAUDE_MODEL, SelfHealer, ir_diff, make_backend  # noqa: E402
+from pipeline.flow import NotAHCReady, NotFaithful, finish, next_stem  # noqa: E402
+from pipeline.self_heal import CLAUDE_LADDER, CLAUDE_MODEL, SelfHealer, heal_with_ladder, ir_diff  # noqa: E402
 from pipeline.stage0_drafter import DraftError, draft, revise  # noqa: E402
 from pipeline.setup_guide import _used_labware, deck_drawing, setup_checklist  # noqa: E402
 from pipeline.venus_layout import LayoutError, compare_with_deck, import_layout  # noqa: E402
@@ -82,6 +83,7 @@ class Run:
         self.source = source
         self.healer, self.model, self.max_rounds, self.feedback = healer, model, max_rounds, feedback
         self.escalate = escalate  # let a repeating failure escalate to a knowledge-base proposal
+        self.drafting_cost = 0.0  # what drafting or revising this protocol cost, USD (the command line counts it too)
         self.started = time.time()
         self.events: List[Dict[str, Any]] = []
         self.cond = threading.Condition()
@@ -113,6 +115,9 @@ def _draft_summary(d) -> Dict[str, Any]:
         "file": paths.in_work(d.path), "attempts": d.attempts, "cost_usd": round(d.cost_usd, 4),
         "protocol_name": d.protocol.get("protocol_name"), "step_count": len(d.protocol["steps"]),
         "assumptions": d.protocol.get("assumptions", []),
+        # a plan written as assay operations (pipeline/operations.py): each one and the IR steps it became
+        "operations": [{"id": o.get("id"), "op": o.get("op"), "ir_steps": o.get("ir_steps"), "sop": o.get("sop")}
+                       for o in d.protocol.get("operations") or []],
         "labware": [{"name": name, "type": m.get("venus_type") or "tip waste", "action": m["action"].replace("_", " "),
                      "where": (f"{m['carrier']['venus_type']} rail {m['carrier']['rails']}, position "
                                f"{m['position']['hamilton']}") if m.get("carrier") else "the deck's tip waste"}
@@ -142,8 +147,18 @@ def _protocol_for(run: Run):
         previous = src["from"]
         d = revise(previous, src["note"], base_deck, current_name=f"{src['name']}.json", deck_file=deck_file,
                    out=io.StringIO(), stem=next_stem(src["name"]))
+    run.drafting_cost += d.cost_usd
     run.emit("draft", _draft_summary(d))
     return d.protocol, d.path.name, previous
+
+
+def _knowledge_hash() -> str:
+    """Fingerprint of the knowledge base as this run starts, so a run can be matched to the knowledge it saw."""
+    import hashlib
+    try:
+        return hashlib.sha256(diagnostics.KNOWLEDGE_BASE.read_bytes()).hexdigest()[:16]
+    except OSError:
+        return "missing"
 
 
 def run_worker(run: Run) -> None:
@@ -151,20 +166,28 @@ def run_worker(run: Run) -> None:
     try:
         protocol, protocol_file, previous = _protocol_for(run)
         deck_config = deck_config_for(protocol, ROOT)
-        backend = make_backend(run.healer, run.model)
+        # the same repair models as the command line: the ladder by default, one model only when the form names one
+        models = [run.model] if run.model else (list(CLAUDE_LADDER) if run.healer == "claude" else [None])
         run.emit("start", {
             "protocol_file": protocol_file,
             "protocol_name": protocol.get("protocol_name", protocol_file),
             "step_count": len(protocol["steps"]),
             "initial_volumes_ul": protocol.get("initial_volumes_ul", {}),
-            "model": backend.model, "max_rounds": run.max_rounds, "feedback": run.feedback, "escalate": run.escalate,
+            "models": models, "model": " -> ".join(m or "default" for m in models),
+            "knowledge_sha256": _knowledge_hash(),  # what the repair model was shown from the knowledge base
+            "max_rounds": run.max_rounds, "feedback": run.feedback, "escalate": run.escalate,
             "simulated_on": "the STAR model of this instrument" if deck_config.get("instrument") else "the generic ChatterBox",
         })
-        healer = SelfHealer(deck_config=deck_config, backend=backend, work_dir=str(work_dir), feedback_mode=run.feedback)
-        result = healer.heal(protocol, max_rounds=run.max_rounds, on_event=run.emit,
-                             escalate_after=1 if run.escalate else None)
-        diagnostics.record_run(result.rounds, protocol_file, backend.model)
-        stored = proposals.submit(result.proposals, protocol_file, backend.model)
+        result, tiers = heal_with_ladder(protocol, deck_config, str(work_dir), run.max_rounds, models=models,
+                                         healer=run.healer, feedback_mode=run.feedback,
+                                         escalate_after=1 if run.escalate else None,
+                                         on_tier=lambda t: run.emit("tier", {"model": t["model"], "status": t["status"],
+                                                                             "rounds": len(t["rounds"]) - 1}),
+                                         on_event=run.emit)
+        rounds = [dict(r, model=tier["model"]) for tier in tiers for r in tier["rounds"]]
+        last = tiers[-1]["model"]
+        diagnostics.record_run(rounds, protocol_file, last)
+        stored = proposals.submit(result.proposals, protocol_file, last)
         done: Dict[str, Any] = {
             "status": result.status,
             "repair_rounds": len(result.rounds) - 1,
@@ -173,11 +196,14 @@ def run_worker(run: Run) -> None:
             "proposals": stored,  # pending, waiting for a person to approve or reject
             "proposals_not_kept": [c for c in result.proposals if c["problems"]],
         }
-        tiers = [{"model": backend.model, "status": result.status, "rounds": result.rounds}]
         source = run.source.get("text") if run.source.get("kind") == "text" else run.source.get("path") or run.source.get("file")
         if result.status in ("HEALED", "ALREADY_PASSING"):
+            # the drafter's assumptions become questions for the scientist, answered on the result card
+            result.protocol = signoff.from_assumptions(result.protocol)
             run.passing, run.name = result.protocol, Path(protocol_file).stem
-            done["report"] = finish(result.protocol, deck_config, run.name, result.rounds, status=result.status)
+            done["report"] = finish(result.protocol, deck_config, run.name, rounds, status=result.status, tiers=tiers,
+                                    cost={"drafting": round(run.drafting_cost, 4),
+                                          "repairs": round(sum(t.get("cost_usd", 0.0) for t in tiers), 4)})
             files = done["report"]["files"]
             runs.record(run.name, source, result.protocol, result.rounds, tiers, True,
                         (paths.WORK / files["summary"]).read_text(), done["report"],
@@ -196,6 +222,10 @@ def run_worker(run: Run) -> None:
         run.emit("run_error", {"message": f"Could not reach Ollama at {OLLAMA}. Is it running (`ollama serve`)?"})
     except (DraftError, DeckError) as e:
         run.emit("run_error", {"message": str(e)})
+    except NotFaithful as e:  # passed the simulator, but scales an SOP volume or undoes a decision the scientist made
+        run.emit("run_error", {"message": f"It passed the simulator but was not saved: {e}"})
+    except NotAHCReady as e:
+        run.emit("run_error", {"message": f"It passed the simulator but was {e}"})
     except Exception as e:  # surface anything else on the page instead of a silent stall
         run.emit("run_error", {"message": f"{type(e).__name__}: {e}"})
     finally:
@@ -438,16 +468,31 @@ def execute_page():
     return send_from_directory(app.static_folder, "execute.html")
 
 
+def _version(stem: str) -> tuple:
+    """(the protocol's name without its revision suffix, its revision number): `x_r2` is revision 2 of `x`."""
+    m = re.fullmatch(r"(.+)_r(\d+)", stem)
+    return (m.group(1), int(m.group(2))) if m else (stem, 1)
+
+
 @app.get("/api/healed")
 def list_healed():
+    """The protocols in healed/, newest first. Only the latest revision of each is listed, since an older one is
+    superseded and must not be run by mistake; `?all=1` lists every version (each marked `superseded`)."""
     items = []
     for path in sorted(HEALED.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
         if path.stem.endswith(("_heal_log", "_report")):
             continue
         p = json.loads(path.read_text())
+        base, revision = _version(path.stem)
         items.append({"name": path.stem, "protocol_name": p.get("protocol_name", path.stem),
-                      "step_count": len(p.get("steps", [])), "modified": path.stat().st_mtime})
-    return jsonify(items)
+                      "step_count": len(p.get("steps", [])), "modified": path.stat().st_mtime,
+                      "base": base, "revision": revision})
+    latest: Dict[str, int] = {}
+    for i in items:
+        latest[i["base"]] = max(latest.get(i["base"], 0), i["revision"])
+    for i in items:
+        i["superseded"] = i["revision"] < latest[i["base"]]
+    return jsonify(items if request.args.get("all") else [i for i in items if not i["superseded"]])
 
 
 @app.get("/api/healed/<name>")
@@ -471,10 +516,68 @@ def healed_setup(name: str):
         "gate": gate,
         "setup": setup,
         "script": paths.in_work(HEALED / f"{path.stem}_plr.py"),
+        "ahc_layout": paths.in_work(HEALED / f"{path.stem}.ahc_layout.yaml"),
         "deck_file": protocol.get("deck_config", DEFAULT_DECK),
         "real_deck": _real_deck_view(protocol, deck_config),
         "instrument_layout": _instrument_layout_id(deck_config),
     })
+
+
+@app.post("/api/healed/<name>/signoff")
+def healed_signoff(name: str):
+    """The scientist answers a question the plan left them (pipeline/signoff.py): `approve` with their own `words`
+    (and a `choice` when it offers options), or `reopen` an approval, also in their words. Saved in the healed IR
+    itself: it changes no step, and from then on no repair or revision may change the values it binds."""
+    path = _healed_path(name)
+    body = request.get_json(force=True)
+    action, iid, words = body.get("action"), body.get("id"), (body.get("words") or "").strip()
+    protocol = json.loads(path.read_text())
+    try:
+        if action == "approve":
+            protocol = signoff.approve(protocol, iid, words, body.get("choice") or None)
+        elif action == "reopen":
+            protocol = signoff.reopen(protocol, iid, words)
+        else:
+            return jsonify({"error": "action is approve or reopen"}), 400
+    except signoff.SignoffError as e:
+        return jsonify({"error": str(e)}), 400
+    path.write_text(json.dumps(protocol, indent=2))
+    result = signoff.summary(protocol)
+    report_path = HEALED / f"{path.stem}_report.json"
+    if report_path.exists():
+        report = json.loads(report_path.read_text())
+        report["signoff"] = result
+        report_path.write_text(json.dumps(report, indent=2))
+    for r in RUNS.values():  # a revision of the run on screen starts from the approved version
+        if r.name == path.stem and r.passing is not None:
+            r.passing = protocol
+    return jsonify(result)
+
+
+@app.get("/api/healed/<name>/ahc-handoff")
+def healed_ahc_handoff(name: str):
+    """AHC's own MCP calls that run this protocol in AHC's simulator, in order (pipeline/tools.py's ahc_handoff)."""
+    path = _healed_path(name)
+    try:
+        return jsonify(tools.call("ahc_handoff", {"protocol": str(path)}))
+    except Exception as e:  # a device step AHC cannot run, or no layout saved next to it
+        return jsonify({"error": f"{type(e).__name__}: {e}"}), 409
+
+
+@app.post("/api/healed/<name>/to-ahc")
+def healed_to_ahc(name: str):
+    """Hand a saved protocol to AHC from the Execute page (the Check page's "Move it to AHC", for a protocol whose
+    run is no longer on screen): revise it onto AHC's labware as its next version, as a new run."""
+    path = _healed_path(name)
+    protocol = json.loads(path.read_text())
+    if any(not r.finished for r in RUNS.values()):
+        return jsonify({"error": "A run is already in progress."}), 409
+    report_path = HEALED / f"{path.stem}_report.json"
+    target = json.loads(report_path.read_text()).get("target") if report_path.exists() else None
+    if target == "ahc":
+        return jsonify({"error": "This protocol is already on AHC's labware."}), 409
+    return _start(Run(source={"kind": "revise", "from": protocol, "name": path.stem, "note": TO_AHC, "to_ahc": True},
+                      healer="claude", model=None, feedback="translated", max_rounds=5, escalate=True, target="ahc"))
 
 
 @app.post("/api/healed/<name>/replay")
@@ -528,6 +631,11 @@ def start_execution():
     if backend not in BACKENDS or mode not in MODES or where not in ("local", "pi"):
         return jsonify({"error": f"backend must be one of {BACKENDS}, mode one of {MODES} and where local or pi."}), 400
     path = _healed_path(str(body.get("name", "")))
+    base, revision = _version(path.stem)
+    newer = [p.stem for p in HEALED.glob(f"{base}_r*.json") if _version(p.stem)[0] == base and _version(p.stem)[1] > revision]
+    if newer:
+        return jsonify({"error": f"A newer version of this protocol exists ({max(newer, key=lambda n: _version(n)[1])}): "
+                                 "run that one."}), 409
     protocol = json.loads(path.read_text())
     gate = _gate(protocol, path.stem)
     if not gate["passed"]:
@@ -576,6 +684,14 @@ def abort_execution(ex_id: str):
     ex = EXECUTIONS.get(ex_id) or abort(404)
     ex.executor.abort()
     return jsonify({"status": "stopping after the current step"})
+
+
+@app.post("/api/executions/<ex_id>/manual-done")
+def confirm_manual_step(ex_id: str):
+    ex = EXECUTIONS.get(ex_id) or abort(404)
+    if ex.finished or not ex.executor.confirm_manual():
+        return jsonify({"error": "The run is not waiting for a manual step."}), 409
+    return jsonify({"status": "continuing"})
 
 
 # --- The Pi the STARlet is plugged into (config/remote.json; pipeline/remote.py) ---
