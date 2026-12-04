@@ -64,11 +64,51 @@ The output ends with the result:
   `Report (review, suggestions, files): <path>_report.json`. Read that file; it holds everything in step 2.
 - **Not written: AHC mode, and AHC would not load this deck.** It passed, but AHC's loader refused the deck with the
   reason it gives. Nothing was written to `healed/`; show the scientist AHC's message.
-- **Not written: the plan does not do what the SOP says.** It passed the simulator but lost an SOP volume or number.
-  Nothing was written to `healed/`; show the scientist the listed differences.
+- **Not written: the plan does not do what the SOP says.** It passed the simulator but lost an SOP volume or number,
+  missed one of its expectations (`E1: expected fraction ...`: a well ends with the wrong contents), or undid a
+  decision the scientist approved (`... but the scientist approved ...`). Nothing was written to `healed/`; show the
+  scientist the listed differences.
 - **NOT READY: did not pass the simulator.** Nothing was written to `healed/`. Show the scientist the summary
   (which models were tried, how many rounds, the final failure) and ask what to change. Never edit a protocol file
   by hand to make it pass, and never present a protocol that did not pass as ready.
+
+## Tools: ask before you guess, check before you run
+
+The plugin serves these as MCP tools (the `precheck` server: `mcp__..._precheck__fit_check` and so on). Call them
+that way when they are listed. If they are not (the server did not start, or the plugin is used without it), the
+same tool runs in the shell: `precheck tool <name> '<JSON arguments>'` (`precheck tool list` shows every tool and its
+arguments). Either way the answer is JSON, and protocol and deck paths are relative to the task folder. Use them
+instead of reasoning about labware or volumes from memory:
+
+| Question | Tool |
+|---|---|
+| What is this labware: capacity, how many channels fit, tip volume, how deep a volume stands? | `labware_info` |
+| Will this volume, with these channels, go in there? | `fits` |
+| What will go wrong in this plan, before simulating it? | `fit_check` |
+| Every failure in a plan (not just the first), with diagnostics | `simulate` |
+| What was on the deck after step N (volumes and contents by reagent)? | `state_at` |
+| Does the plan leave in each well what the experiment needs? | `check_outcomes` |
+| Which assay operations exist, and what does one take and guarantee? | `list_operations`, `describe_operation` |
+| Turn a plan written as operations into a protocol | `build_from_operations` |
+| Which steps and script lines carry out each SOP sentence? | `trace` (`"format": "markdown"` for a table) |
+| The scientist's open questions and approved decisions | `signoff_list`, `signoff_from_assumptions`, `signoff_ask`, `signoff_approve`, `signoff_reopen` |
+| The AHC calls that run a healed protocol, in order, ending with the final volume check | `ahc_handoff` |
+
+The drafter writes plans as these operations when it can, so a drafted protocol usually carries `operations` and
+`expectations` already; the full check (`precheck "<protocol>" --yes`) still runs in the shell, since it takes
+minutes.
+
+- **Writing a plan yourself** (an SOP the drafter handles badly, or a part of one): write it as operations
+  (`serial_dilution`, `distribute`, `transfer`, `mix`, `wash`, `incubate`, `shake`, `manual`), each tagged with the
+  SOP requirement it carries out, and expand it with `build_from_operations`. The operations split volumes into
+  trips the tips can take (never scaling them) and add the expectations `check_outcomes` and the gate hold the plan
+  to. Then check it: `precheck --protocol <the IR> --heal --yes`.
+- **A dilution factor the SOP leaves open** ("1 mL into 10 mL" is 1:11 by total volume, 1:10 by how people often say
+  it): never choose silently. Ask with `signoff_ask` (options, and `binds` naming the value it decides, e.g.
+  `operations/O1/factor`), and put the scientist's answer in with `signoff_approve`.
+- **`signoff_approve` takes the scientist's own words, verbatim.** Never write them yourself and never approve for
+  the scientist. Once approved, no repair or revision may change the bound values; only `signoff_reopen`, with the
+  scientist's words, releases them.
 
 ## 2. Show the scientist what to review
 
@@ -79,10 +119,18 @@ From the report, briefly and in this order:
    uL per sample, the SOP's sentence), with `fidelity.scope` (what part of the SOP was covered and what was left
    out). Ask the scientist to confirm none is missing: the list was read from their text by a model. Any requirement
    done on the robot in another way than the SOP says (pipette mixing for vortexing), done outside the run, or changed
-   at their request (`deviation`) is in `needs_review`. An SOP quantity changes only when the scientist asks for it
+   at their request (`deviation`) is in `needs_review`, and so is every `fidelity.advisories` entry (a requirement
+   with no tagged step, a number not on a device step or instruction, the SOP's order, an untagged addition). These
+   did not hold the plan back: go through them with the scientist. An SOP quantity changes only when the scientist asks for it
    with a revision; never propose scaling one yourself.
+   For a table that runs from each SOP sentence to the script lines that carry it out, run
+   `precheck tool trace '{"protocol": "<files.ir>", "format": "markdown"}'` and show it.
 3. **Assumptions** (`review.assumptions`): every one. These are choices the drafter made that the text did not settle
-   (number of samples, which container).
+   (number of samples, which container). To make them decisions the scientist signs off, run
+   `signoff_from_assumptions` on `<files.ir>` and go through `signoff.open` with them; `signoff.approved` lists what
+   they already decided.
+   **Outcomes** (`outcomes`): the expectations checked against what each well holds at the end, with any that
+   failed or could not be checked.
 4. **Design parameters**: a table from `review.wells` (plate, column, final volume, contents with each dilution) and
    one from `review.reagents` (load, drawn, left over, capacity). Mention any `flags`.
 5. **Labware and deck** (`review.labware`): what was chosen and where it sits, and anything the operator has to place
@@ -113,11 +161,12 @@ skill. Simulate mode only: never a real robot in this step.
    steps below use that version's files. An AHC-mode protocol goes as it is.
 1. Copy `<files.ahc_layout>` into the task folder's `.ahc/layouts/` (the precheck folder has its own `.ahc/`).
 2. Set up a simulated STARlet (`configure_devices`, simulation), and have the scientist confirm the configuration.
-3. Load the layout, run the deck check, then the protocol's steps from `<files.ir>` as AHC calls, one plate column at
-   a time, verifying each stage the lab-hardware skill names. A `manual` step becomes
-   `request_manual_step(instruction, labware, duration_min, empties)` from its entry in the report's `manual_steps`
-   (`empties` there are already AHC targets), followed right away by `record_verdict` with its `ask_person`: the
-   scientist approves it once the step is done (in simulation they confirm they would do it).
+3. Get the run from `ahc_handoff` on `<files.ir>`: AHC's calls in order, with AHC's arguments (the plan, the layout,
+   the deck check, every step, and `volumes_match` with the final volumes PreCheck's protocol leaves). Make those
+   calls with AHC's tools, in that order, changing no argument. A `request_manual_step` (and a verify that answers
+   pending) is followed by `record_verdict` with the scientist's answer: they approve a manual step once it is done
+   (in simulation they confirm they would do it). Report the `volumes_match` verdict: it is AHC's digital twin
+   agreeing, or not, with what PreCheck says the run leaves.
 4. Report what AHC accepted and what it refused, with AHC's own messages. A refusal is a finding: say so, and do not
    edit the protocol to get past it. Send the refusal back to the scientist as a change to make (step 4).
 

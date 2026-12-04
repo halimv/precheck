@@ -12,9 +12,9 @@ labware library. Other ground truth: --instrument, --labware, --deck.
   0. Require    Claude, in a session that knows nothing of the robot, lists what the protocol requires: each
                 liquid added per sample and how much, each other step with its numbers, each with the sentence
                 it comes from (checked against the text).
-  1. Draft      Claude writes the protocol IR and names the labware it needs by role (drafts/). The IR is held
-                to the requirements (pipeline/fidelity.py): the SOP's volumes, never scaled, its numbers and
-                its order; a draft that changes them goes back to Claude.
+  1. Draft      Claude writes the protocol IR and names the labware it needs by role (drafts/). The IR is compared
+                with the requirements (pipeline/fidelity.py): a draft that scales an SOP addition volume goes
+                back to Claude; anything else that differs (numbers, order, missing steps) is listed for review.
   2. Deck       The needs become real labware from VENUS's library, placed on the deck that is on the
                 instrument; what nothing fits goes back to Claude (decks/).
   3. Check      The IR is compiled to PyLabRobot and run on PyLabRobot's STAR model configured as this
@@ -208,6 +208,12 @@ def _source(args, protocol_file):
 
 
 def main():
+    if sys.argv[1:2] == ["tool"]:  # an agent's tool call (pipeline/tools.py): JSON in, JSON out
+        from pipeline.tools import main as tool_main
+        sys.exit(tool_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["mcp"]:  # the same tools as an MCP server on stdio (pipeline/mcp_server.py, .mcp.json)
+        from pipeline.mcp_server import serve
+        sys.exit(serve())
     if "--setup" in sys.argv[1:]:  # the plugin's requirements and this folder's working folders; no protocol needed
         from pipeline import workfolder
         argv = sys.argv[1:]

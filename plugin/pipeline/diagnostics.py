@@ -310,6 +310,7 @@ REJECTION_KINDS = [  # (text in the harness's rejection message, how it is talli
     ("Only the failing step", "edits a step other than the failing one"),
     ("is replaced twice", "replaces the same step twice"),
     ("set_initial_volume needs", "set_initial_volume on something that is not a container"),
+    ("but the scientist approved", "changes a value the scientist signed off"),
     ("Unknown edit op", "unknown edit op"),
     ("no edits were proposed", "no edits proposed"),
 ]

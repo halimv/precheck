@@ -123,6 +123,21 @@ def expected_volumes(protocol: Dict[str, Any], kinds: Dict[str, str]) -> Dict[st
     return {w: round(max(vol[w], 0.0), 3) for w in sorted(touched)}
 
 
+def plan_for(protocol: Dict[str, Any]) -> Tuple[List[str], Dict[int, int]]:
+    """AHC's plan for the protocol (report_decision takes at most 40 steps, so the IR's steps go in groups, one plan
+    step per group), and the plan step each IR step belongs to. Plan step 1 loads the layout, 2 checks the deck, the
+    last checks the final volumes."""
+    steps = protocol["steps"]
+    size = -(-len(steps) // (MAX_PLAN - 3))
+    groups = [steps[i:i + size] for i in range(0, len(steps), size)]
+    plan_step_of = {s["step"]: 3 + g for g, group in enumerate(groups) for s in group}
+    plan = (["Load PreCheck's deck as its AHC layout", "Check the deck matches the layout"]
+            + [(f"IR step {g[0]['step']}" if len(g) == 1 else f"IR steps {g[0]['step']}-{g[-1]['step']}")
+               + f": {g[0].get('description') or g[0]['action']}" for g in groups]
+            + ["Check the final volumes against the ones PreCheck's protocol leaves"])
+    return plan, plan_step_of
+
+
 def layout_name(stem: str) -> str:
     """A name AHC saves a layout under: letters, digits, '_', '.', '-', at most 64 characters. A longer protocol name
     keeps its start and its end (the date and the version, which tell versions apart)."""
@@ -161,15 +176,7 @@ async def replay(protocol_path: Path, task: Path, ahc_mcp: str, layout_path: Opt
     kinds = _kinds(layout)
     calls = calls_for(protocol, kinds)
     expected = expected_volumes(protocol, kinds)
-    # AHC takes a plan of at most 40 steps: the IR's steps go in groups, one plan step per group
-    steps = protocol["steps"]
-    size = -(-len(steps) // (MAX_PLAN - 3))
-    groups = [steps[i:i + size] for i in range(0, len(steps), size)]
-    plan_step_of = {s["step"]: 3 + g for g, group in enumerate(groups) for s in group}
-    plan = (["Load PreCheck's deck as its AHC layout", "Check the deck matches the layout"]
-            + [(f"IR step {g[0]['step']}" if len(g) == 1 else f"IR steps {g[0]['step']}-{g[-1]['step']}")
-               + f": {g[0].get('description') or g[0]['action']}" for g in groups]
-            + ["Check the final volumes against the ones PreCheck's protocol leaves"])
+    plan, plan_step_of = plan_for(protocol)
     record: Dict[str, Any] = {"protocol": str(protocol_path), "layout": str(layout_path), "task": str(task),
                               "ahc_mcp": ahc_mcp, "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "calls": [],
                               "refused": None, "manual_steps": 0, "finished": False}

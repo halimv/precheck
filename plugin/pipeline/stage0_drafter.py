@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Optional, TextIO
 
 from pipeline import deck_builder
 from pipeline import fidelity
+from pipeline import operations
 from pipeline import paths
 from pipeline.deck import INSTRUMENT_DECK, ROOT, build_deck, loaded_wells
 from pipeline.labware_limits import labware_limits
@@ -113,10 +114,10 @@ place in the order: {{"action": "manual", "labware": "<the labware the operator 
 "empties" lists the plate columns the step leaves empty (a spin column's flow-through that is discarded); leave it out \
 otherwise. Tips must be off before a manual step. The operator is asked to do it and the robot waits, so keep the \
 instruction exact and complete, with every number as the protocol writes it.
-{extended}
+{extended}{operations}
 # What the protocol requires
-These requirements were read from the protocol, in its order. The plan is checked against them, and a plan that \
-changes any of them is sent back:
+These requirements were read from the protocol, in its order. A plan that changes the volume an addition puts into \
+each sample is sent back; the rest is shown to the scientist for review:
 {requirements}
 - Tag every step that carries out a requirement with "sop": "<id>" (a list of ids if one step does several): the \
 dispenses of an addition, the manual or incubate step of anything else. Each addition puts exactly its volume into every \
@@ -124,8 +125,9 @@ sample, from a reservoir or tube whose "reagents" entry names that reagent; no r
 - The requirements happen in this order. Only the first or last ones may be done wholly before or after the run \
 (weighing tissue, reading a spectrophotometer, storage): list their ids in "outside_run". Every one in between is in the \
 plan, as a manual step if the robot cannot do it.
-- A requirement keeps its numbers (temperatures, times, speeds, g-forces, amounts): write them in the manual \
-instruction as the protocol writes them, or set them on the incubate/shake step.
+- A requirement keeps its numbers (temperatures, times, speeds, g-forces, amounts): set them on the incubate/shake \
+step, or write them in the manual instruction the operator follows. Never add a step only to state a number: a ratio \
+or concentration is kept by moving the right volumes, which is checked in the liquid.
 
 # Protocol text from the scientist
 <protocol>
@@ -187,6 +189,33 @@ change affects them. If the request changes something a requirement fixes (a vol
 add to "deviations": {{"sop": "<id>", "volume_ul": <new uL per sample> or "values": [{{"value": .., "unit": ".."}}] \
 or "omit": true, "approved": "<the words of the request that ask for it, copied exactly>"}}; keep the deviations already \
 in the plan. Reply with the whole revised plan as a single JSON object in a ```json block.
+"""
+
+OPERATIONS_TEXT = """
+# Writing the plan as operations (preferred)
+Instead of "steps", give the plan "operations": the protocol's work as assay operations, in its order. Each one \
+expands into steps the same way every time: tips picked up from the plan's tip racks and dropped, a volume larger \
+than a tip takes split into trips that add up to it (never scaled), mixing, and each step tagged with the "sop" you \
+give the operation. The expanded plan is then checked like any other, and also against what each operation \
+guarantees (a serial dilution's columns must hold the sample at the right fraction). Write steps yourself only for \
+work no operation covers, inside a "steps" operation. Give the plan "operations" or "steps", not both.
+  "operations": [
+    {{"op": "serial_dilution", "sample": "culture", "diluent": "diluent", "plate": "dilution_plate", \
+"columns": [1, 2, 3, 4, 5, 6], "factor": 10, "well_volume_ul": 100, "sop": {{"diluent": "R1", "sample": "R2", \
+"transfers": "R3"}}}},
+    {{"op": "manual", "instruction": "Plate 100 uL of each dilution onto agar", "labware": "dilution_plate", "sop": "R4"}}
+  ]
+Labware in an operation is a name from "labware". Each operation that needs tips takes a fresh tip column (a serial \
+dilution takes one per column, plus two): list enough tip racks in "labware".
+A dilution factor is total volume / transfer volume: "1 ml into 10 ml" is factor 11, "1:10" is factor 10. When the \
+text could mean either, choose one and say which in "assumptions".
+Operations:
+{catalogue}
+"""
+
+REVISE_OPERATIONS = """
+This plan is written as "operations": revise the operations, not steps. Its steps are expanded from them again (and \
+repaired again if they need it). Reply with "operations" and no "steps".
 """
 
 RETRY = """\
@@ -338,8 +367,21 @@ def build_prompt(source_text: str, base_deck: Dict[str, Any], pdf: Optional[Path
     if "heater_shaker" in (base_deck.get("devices") or ()):
         extended += DEVICES_TEXT
     extended += TARGET_TEXT.get(base_deck.get("catalog"), "")
+    ops = OPERATIONS_TEXT.format(catalogue=operations.prompt_text(list(allowed_operations(devices))))
     return PROMPT.format(**available(base_deck), well_min=30, actions=", ".join(actions),
-                         extended=extended, requirements=reqs, source=source)
+                         extended=extended, operations=ops, requirements=reqs, source=source)
+
+
+def allowed_operations(devices: tuple) -> tuple:
+    """The operations a plan may use: those that need a device (pipeline/operations.NEEDS_DEVICES) only when the deck
+    has one."""
+    return tuple(n for n in operations.OPERATIONS if devices or n not in operations.NEEDS_DEVICES)
+
+
+def expand_operations(plan: Dict[str, Any], deck_config: Dict[str, Any]) -> Dict[str, Any]:
+    """A plan written as operations, expanded into steps on its resolved deck (pipeline/operations.py). Raises
+    OperationError (a ValueError) with what to fix."""
+    return operations.build(plan, deck_config)
 
 
 def extract_requirements(src: Dict[str, Any], model: Optional[str] = None, out: TextIO = sys.stdout,
@@ -394,10 +436,17 @@ def devices_of(base_deck: Dict[str, Any]) -> tuple:
 
 
 def structural_errors(plan: Dict[str, Any], devices: tuple = ()) -> List[str]:
-    """Problems that stop the IR from compiling at all, before any labware is looked up."""
+    """Problems that stop the IR from compiling at all, before any labware is looked up. A plan written as operations
+    has its operation calls checked here (pipeline/operations.check_calls); its steps are checked once they are
+    expanded on the resolved deck."""
     steps = plan.get("steps")
-    if not isinstance(steps, list) or not steps:
-        return ["'steps' must be a non-empty list"]
+    by_ops = operations.is_operations_plan(plan)
+    expanded = isinstance(plan.get("operations"), list) and all(
+        isinstance(o, dict) and "ir_steps" in o for o in plan["operations"])  # by operations.build, not a reply
+    if plan.get("steps") and plan.get("operations") and not expanded:
+        return ["give the plan \"operations\" or \"steps\", not both (put written-out steps in a \"steps\" operation)"]
+    if not by_ops and (not isinstance(steps, list) or not steps):
+        return ["the plan needs \"operations\" (preferred) or \"steps\": a non-empty list"]
     needs = plan.get("labware")
     errors = deck_builder.need_errors(needs, devices)
     if errors:
@@ -411,6 +460,8 @@ def structural_errors(plan: Dict[str, Any], devices: tuple = ()) -> List[str]:
         elif kinds.get(lid) != "container":
             errors.append(f"initial_volumes_ul names '{lid}', which is not a reservoir or tube in 'labware' "
                           "(or plate wells, as \"plate:A1:H1\")")
+    if by_ops:
+        return (errors + operations.check_calls(plan, kinds, allowed_operations(devices)))[:10]
     for i, s in enumerate(steps, start=1):
         if not isinstance(s, dict):
             errors.append(f"step {i} is not an object")
@@ -575,11 +626,21 @@ def _ask_for_plan(prompt: str, base_deck: Dict[str, Any], model: Optional[str], 
             replies.append(reply["text"])
             cost += reply["cost_usd"]
             session = reply["session_id"]
+            resolution = None
             try:
                 plan = extract_plan(reply["text"])
                 errors = structural_errors(plan, devices_of(base_deck))
-                unfaithful = [] if errors else fidelity_errors(plan, requirements or [], revisions, note)
-            except ValueError as e:
+                if not errors and operations.is_operations_plan(plan):
+                    # Operations expand on the real deck (tip sizes, the waste), so its labware is found first.
+                    resolution = deck_builder.resolve(plan["labware"], base_deck, name=plan.get("protocol_name") or name)
+                    if resolution.ok:
+                        plan = expand_operations(plan, resolution.deck_config)
+                        out.write(f"\n[operations] {len(plan['operations'])} operation(s) expanded into "
+                                  f"{len(plan['steps'])} steps\n")
+                        errors = structural_errors(plan, devices_of(base_deck))  # the expanded steps compile
+                checked = not errors and (resolution is None or resolution.ok)
+                unfaithful = fidelity_errors(plan, requirements or [], revisions, note) if checked else []
+            except ValueError as e:  # not JSON, or an operation that cannot be expanded (OperationError)
                 errors, unfaithful = [str(e)], []
             if errors:
                 out.write(f"\n[draft] attempt {attempt} not usable: {'; '.join(errors)}\n")
@@ -589,7 +650,8 @@ def _ask_for_plan(prompt: str, base_deck: Dict[str, Any], model: Optional[str], 
                 out.write(f"\n[fidelity] attempt {attempt} changes the experiment:\n" + "\n".join(f"  - {e}" for e in errors) + "\n")
                 next_prompt = RETRY.format(errors=fidelity.feedback(errors))
             else:
-                resolution = deck_builder.resolve(plan["labware"], base_deck, name=plan.get("protocol_name") or name)
+                if resolution is None:
+                    resolution = deck_builder.resolve(plan["labware"], base_deck, name=plan.get("protocol_name") or name)
                 if resolution.ok:
                     return plan, resolution, replies, cost, deck_rounds
                 deck_rounds += 1
@@ -675,6 +737,14 @@ def revise(
     history = current.get("revisions", [])
     hidden = ("source", "revisions", "deck_config", "requirements", "requirements_scope")
     plan_only = {k: v for k, v in current.items() if k not in hidden}
+    by_ops = isinstance(current.get("operations"), list) and bool(current["operations"])
+    if by_ops:  # the operations are the plan; the steps and their expectations are made from them again
+        plan_only.pop("steps", None)
+        plan_only["operations"] = [{k: v for k, v in o.items() if k != "ir_steps"} for o in current["operations"]]
+        hand = [e for e in current.get("expectations") or [] if not e.get("op")]
+        plan_only.pop("expectations", None)
+        if hand:
+            plan_only["expectations"] = hand
     earlier = "".join(f"\n- {r['note']}" for r in history)
     requirements = current.get("requirements") or []
     prompt = build_prompt(source["text"] or "(Not available; work from the current plan.)", base_deck,
@@ -682,6 +752,8 @@ def revise(
     prompt += REVISE.format(
         current=json.dumps(plan_only, indent=1), note=note,
         history=f" Changes the scientist already asked for:{earlier}" if history else "")
+    if by_ops:
+        prompt += REVISE_OPERATIONS
     plan, resolution, replies, cost, deck_rounds = _ask_for_plan(prompt, base_deck, model, out, max_attempts,
                                                                  name=current_name, requirements=requirements,
                                                                  revisions=history, note=note)

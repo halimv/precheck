@@ -68,6 +68,10 @@ def plan(atl=180.0, pk=20.0, atl_split=1):
             "outside_run": ["R6"]}
 
 
+def advisories(p, notes=()):
+    return fidelity.check(p, KINDS, notes)["advisories"]
+
+
 def errors(p, notes=()):
     return fidelity.check(p, KINDS, notes)["errors"]
 
@@ -115,45 +119,56 @@ def test_a_scaled_volume_is_refused_and_split_dispenses_that_add_up_are_not():
     assert errors(plan(atl_split=2)) == []  # 2 x 90 uL is the SOP's 180
 
 
-def test_a_manual_step_keeps_the_sops_numbers():
+def test_a_number_missing_from_a_manual_step_is_for_review_not_sent_back():
     p = plan()
     p["steps"][-1]["instruction"] = "Incubate dilution_plate at 56 C until lysed"
-    assert any("does not keep 30 min" in e for e in errors(p))
+    assert errors(p) == [] and any("30 min is not on a device step or in a manual instruction" in a for a in advisories(p))
     p = plan()
     p["steps"][0]["instruction"] = "Place 4 mg minced tissue in each well"  # tissue scaled with the volumes
-    assert any("R1" in e and "does not keep 10 mg" in e for e in errors(p))
+    assert errors(p) == [] and any("R1" in a and "10 mg is not" in a for a in advisories(p))
 
 
 def test_a_manual_addition_says_the_volume():
     p = plan()
     p["steps"] = [s for s in p["steps"] if s.get("sop") != "R2" and not (s["action"] == "aspirate" and s["labware"] == "diluent")]
     p["steps"].insert(1, step("manual", "dilution_plate", channels=[0], sop="R2", instruction="Add Buffer ATL to each well"))
-    assert any("manual instruction does not say 180 uL" in e for e in errors(p))
+    assert errors(p) == [] and any("manual instruction does not say 180 uL" in a for a in advisories(p))
     p["steps"][1]["instruction"] = "Add 180 uL Buffer ATL to each well of column 1"
-    assert errors(p) == []
+    assert errors(p) == [] and advisories(p) == []
 
 
-def test_nothing_is_missing_out_of_order_or_added():
+def test_missing_out_of_order_or_untagged_work_is_for_review_not_sent_back():
+    def flagged(p, *words):
+        return errors(p) == [] and any(all(w in a for w in words) for a in advisories(p))
+
     p = plan()
     p["steps"] = [s for s in p["steps"] if s.get("sop") != "R5"]
-    assert any("R5 (1.4) incubate" in e and "is not carried out" in e for e in errors(p))
+    assert flagged(p, "R5 (1.4) incubate", "no step is tagged as doing it")
 
     p = plan()
     p["outside_run"] = ["R4", "R6"]  # one in the middle
-    assert any("only the first or last requirements" in e for e in errors(p))
+    assert flagged(p, "in the middle of the SOP")
 
     p = plan()
     p["steps"][0]["sop"] = "R3"  # the tissue step now claims an addition that comes later
     p["steps"][7]["sop"] = "R1"
-    assert any("comes before" in e and "keep the SOP's order" in e for e in errors(p))
+    assert any("comes before" in a and "check the order" in a for a in advisories(p))
 
     p = plan()
     del p["steps"][3]["sop"]  # Buffer ATL into the samples with no requirement for it
-    assert any("dispenses diluent into dilution_plate, but no SOP requirement says so" in e for e in errors(p))
+    assert flagged(p, "dispenses diluent into dilution_plate", "check it belongs")
 
     p = plan()
     p["reagents"]["diluent"] = "Buffer AL"  # the wrong buffer
-    assert any("does not hold Buffer ATL" in e for e in errors(p))
+    assert flagged(p, "check it holds Buffer ATL")
+
+
+def test_advisories_reach_the_scientist_in_the_report():
+    p = plan()
+    p["steps"][-1]["instruction"] = "Incubate dilution_plate at 56 C until lysed"
+    items = review_items(p, [], {"assumptions": [], "wells": []}, [], {}, fidelity=fidelity.check(p, KINDS))
+    assert any(i["severity"] == "check" and i["item"] == "Compare with the SOP" and "30 min" in i["detail"]
+               for i in items)
 
 
 def test_only_the_scientists_request_changes_an_sop_quantity():

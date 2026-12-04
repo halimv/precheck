@@ -10,7 +10,12 @@ lists its requirements: each liquid added to a sample and how much, and each oth
 checked against the SOP text here (`spec_errors`): every quote must be in the SOP, and every number must be in its
 quote, so a requirement cannot be invented or misread into a different quantity.
 
-The drafter tags each step with the requirement it carries out ("sop": "R3"), and `check` holds the plan to the list:
+The drafter tags each step with the requirement it carries out ("sop": "R3"), and `check` compares the plan with the
+list. Only two findings hold a plan back (`errors`): an addition whose robot dispenses put a different volume into a
+sample than the SOP's (a scaled volume), and an SOP quantity changed without the scientist's request. Everything else
+is an advisory for the scientist's review (`advisories`), never sent back to the drafter: held as gates, these rules
+rejected sound plans ("1:10" not written in any text, a dilution series whose stages are not samples, "-80°C" against
+"-80 °C") and pushed the drafter to write numbers into filler manual steps instead of doing the work. The advisories:
 
 - every requirement is carried out (by the robot, as a manual step, or declared done before or after the run in
   "outside_run", which only the first or last requirements may be);
@@ -19,6 +24,8 @@ The drafter tags each step with the requirement it carries out ("sop": "R3"), an
 - every other requirement keeps the SOP's numbers (in the manual instruction, or the incubate/shake settings);
 - the requirements happen in the SOP's order, and every robot addition reaches the same number of samples;
 - no reagent goes into a sample that no requirement asks for.
+
+What a ratio or concentration does to the liquid is checked as an outcome (pipeline/outcomes.py), not as text.
 
 Nothing scales a volume. A plan that cannot fit the SOP's volumes on the robot uses larger labware, splits an addition
 into several dispenses, or hands that addition to the operator as a manual step. Only the scientist may change an SOP
@@ -214,16 +221,18 @@ def _well_name(well: Tuple) -> str:
 
 
 def check(protocol: Dict[str, Any], kinds: Dict[str, str], extra_notes: Tuple[str, ...] = ()) -> Dict[str, Any]:
-    """Hold the plan to its requirements. Returns {"errors": [...], "requirements": [one row per requirement: how it is
-    carried out], "samples": n, "checked": bool}. A plan with no requirements (not drafted from an SOP) is not checked.
+    """Compare the plan with its requirements. Returns {"errors": [what holds it back: a scaled addition, an unapproved
+    or malformed change], "advisories": [what the scientist should look at], "requirements": [one row per requirement:
+    how it is carried out], "samples": n, "checked": bool}. A plan with no requirements (not drafted from an SOP) is not checked.
     `kinds` maps labware to its deck kind (plate, container, tip_rack, trash). `extra_notes` are revision requests
     not yet in the plan's "revisions"."""
     reqs = protocol.get("requirements") or []
     if not reqs:
-        return {"checked": False, "errors": [], "requirements": [], "samples": None}
+        return {"checked": False, "errors": [], "advisories": [], "requirements": [], "samples": None}
     steps = protocol.get("steps", [])
     ids = {r["id"] for r in reqs}
     errors: List[str] = []
+    advisories: List[str] = []
     deviations = _approved_deviations(protocol, ids, errors, extra_notes)
     by_req, liquid, untagged = _realization(protocol, kinds)
     names = protocol.get("reagents") or {}
@@ -236,15 +245,15 @@ def check(protocol: Dict[str, Any], kinds: Dict[str, str], extra_notes: Tuple[st
         if o not in ids:
             errors.append(f"outside_run names {o!r}, which is not a requirement")
         elif o in by_req:
-            errors.append(f"{o} is in outside_run but steps carry it out")
+            advisories.append(f"{o} is listed as done outside the run, but steps carry it out; check which is meant")
     order = [r["id"] for r in reqs]
     out_pos = sorted(order.index(o) for o in outside if o in order)
     n = len(order)
     head = [p for p in out_pos if p < n / 2]
     tail = [p for p in out_pos if p >= n / 2]
     if head != list(range(len(head))) or tail != list(range(n - len(tail), n)):
-        errors.append("only the first or last requirements may be done outside the run (outside_run); one in the "
-                      "middle must be in the plan, as a manual step if the robot cannot do it")
+        advisories.append("a requirement in the middle of the SOP is listed as done before or after the run "
+                          "(outside_run): check the operator can do it then")
 
     rows, counts, last_first = [], {}, None
     for r in reqs:
@@ -264,8 +273,7 @@ def check(protocol: Dict[str, Any], kinds: Dict[str, str], extra_notes: Tuple[st
             rows.append(row)
             continue
         if not idx:
-            errors.append(f"{describe(r)} is not carried out: tag the steps that do it with \"sop\": \"{rid}\" (a manual "
-                          "step if the robot cannot)")
+            advisories.append(f"{describe(r)}: no step is tagged as doing it; check the plan does it")
             rows.append({**row, "how": "missing"})
             continue
         tagged = [steps[i] for i in idx]
@@ -285,13 +293,13 @@ def check(protocol: Dict[str, Any], kinds: Dict[str, str], extra_notes: Tuple[st
         want = (dev or {}).get("values", r.get("values")) or []
         for v in want:
             if not all(_has(numbers, x) for x in _values(v) or []):
-                errors.append(f"{describe(r)}: the plan does not keep {_shown(v)}"
-                              + " (write it in the manual instruction as the SOP does, or set it on the incubate/shake step)")
+                advisories.append(f"{describe(r)}: {_shown(v)} is not on a device step or in a manual instruction; "
+                                  "check the plan keeps it")
         if r.get("kind") == "addition":
             vol = (dev or {}).get("volume_ul", r.get("volume_ul"))
             wells = liquid["added"].get(rid, {})
             if robot and not wells:
-                errors.append(f"{describe(r)}: steps tagged {rid} dispense nothing into a sample")
+                advisories.append(f"{describe(r)}: steps tagged {rid} dispense nothing into a sample")
             if isinstance(vol, (int, float)) and wells:
                 wrong = {w: v for w, v in wells.items() if abs(v - vol) > max(0.05, 0.005 * vol)}
                 if wrong:
@@ -307,23 +315,24 @@ def check(protocol: Dict[str, Any], kinds: Dict[str, str], extra_notes: Tuple[st
                 want_words = _words(r.get("what", ""))
                 for s in srcs:
                     if kinds.get(s) == "container" and want_words and not (want_words & _words(f"{s} {names.get(s, '')}")):
-                        errors.append(f"{describe(r)} is dispensed from {s} ({names.get(s, 'no reagent named')}), which "
-                                      f"does not hold {r.get('what')}: name the reagent it holds in 'reagents'")
+                        advisories.append(f"{describe(r)} is dispensed from {s} ({names.get(s, 'no reagent named')}); "
+                                          f"check it holds {r.get('what')}")
             if manual and isinstance(vol, (int, float)) and not _has(volumes_ul(said), float(vol)):
-                errors.append(f"{describe(r)}: the manual instruction does not say {vol:g} uL (write the SOP's volume)")
+                advisories.append(f"{describe(r)}: the manual instruction does not say {vol:g} uL")
         first = min(idx)
         if last_first is not None and first < last_first[0]:
-            errors.append(f"{rid} comes before {last_first[1]} in the plan (step {steps[first].get('step', first + 1)}), "
-                          "but after it in the SOP: keep the SOP's order")
+            advisories.append(f"{rid} comes before {last_first[1]} in the plan (step {steps[first].get('step', first + 1)}), "
+                              "but after it in the SOP: check the order does not matter")
         last_first = (first, rid) if last_first is None or first >= last_first[0] else last_first
         rows.append(row)
 
     if len(set(counts.values())) > 1:
         shown = ", ".join(f"{k}: {v}" for k, v in counts.items())
-        errors.append(f"the robot's additions reach different numbers of samples ({shown}); every sample gets every one")
+        advisories.append(f"the robot's additions reach different numbers of wells ({shown}); check each sample "
+                          "gets every addition (a dilution series' stages may differ)")
     for u in untagged:
-        errors.append(f"{u}, but no SOP requirement says so: tag it with the requirement it carries out")
-    return {"checked": True, "errors": errors[:15], "requirements": rows,
+        advisories.append(f"{u}, and no SOP requirement is tagged on it; check it belongs")
+    return {"checked": True, "errors": errors[:15], "advisories": advisories, "requirements": rows,
             "samples": next(iter(counts.values()), None) if counts else None}
 
 

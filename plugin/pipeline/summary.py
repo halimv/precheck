@@ -52,7 +52,7 @@ def review_items(protocol: Dict[str, Any], rounds: List[Dict[str, Any]], review:
         left = "; ".join(scope.get("left_out") or [])
         add("check", "fidelity", f"Held to {len(rows)} requirements read from the SOP"
             + (f" ({scope['covered']})" if scope.get("covered") else ""),
-            "Every volume and number below is the SOP's. Confirm none is missing." + (f" Left out: {left}." if left else "")
+            "Every addition volume below is the SOP's. Confirm none is missing." + (f" Left out: {left}." if left else "")
             + ("" if scope.get("quotes_checked", True) else " The SOP is a scan: its quotes could not be checked."))
         for r in rows:
             if r.get("deviation"):
@@ -63,9 +63,13 @@ def review_items(protocol: Dict[str, Any], rounds: List[Dict[str, Any]], review:
                 add("must", "fidelity", f"{r['requirement']}: changed to {change}", f"You asked: \"{d.get('approved')}\"")
             elif r.get("how") == "before or after the run, by hand":
                 add("check", "fidelity", f"{r['requirement']}: done before or after the run, not in the plan", r.get("quote", ""))
+            elif r.get("how") == "missing":
+                pass  # listed with the advisories below
             elif r.get("kind") == "step" and r.get("how") == "on the robot":
                 add("check", "fidelity", f"{r['requirement']}: done on the robot (steps {_span(r['steps'])})",
                     f"The SOP says: \"{r.get('quote')}\". Confirm the robot's way does the same.")
+    for note in fid.get("advisories") or []:
+        add("check", "fidelity", "Compare with the SOP", note)
     for s in protocol.get("steps", []):
         if s.get("action") == "manual":
             took = f" (about {s['duration_min']:g} min)" if isinstance(s.get("duration_min"), (int, float)) else ""

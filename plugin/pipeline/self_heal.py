@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from pipeline import proposals
+from pipeline import proposals, signoff
 from pipeline.deck import loaded_wells
 from pipeline.diagnostics import rejection_kind
 from pipeline.stage2_compiler import ACTIONS, CompilationError, compile_protocol, translate_step
@@ -325,6 +325,11 @@ def apply_valid_edits(
                 errors.append(f"set_initial_volume needs a container ID from the deck (or plate wells as "
                               f"\"plate:A1:H1\", uL per well) and a volume >= 0, got {edit}.")
                 continue
+            trial = {**new, "initial_volumes_ul": {**(new.get("initial_volumes_ul") or {}), lid: vol}}
+            held = [e for e in signoff.guard(trial, against=protocol) if e.startswith(f"initial_volumes_ul/{lid} ")]
+            if held:  # the scientist signed this load off (pipeline/signoff.py)
+                errors.append(f"set_initial_volume on '{lid}' is refused: {held[0]}")
+                continue
             new.setdefault("initial_volumes_ul", {})[lid] = vol
         elif op == "replace_step":
             n = edit.get("step")
@@ -343,6 +348,8 @@ def apply_valid_edits(
                 step = {key: v for key, v in s.items() if key != "step"}
                 if "sop" in replaced and "sop" not in step and step.get("action") == replaced.get("action"):
                     step["sop"] = replaced["sop"]  # a split step still carries out the SOP requirement it did
+                if "op" in replaced and "op" not in step:
+                    step["op"] = replaced["op"]  # and still belongs to the operation it came from (pipeline/trace.py)
                 # Each replacement step must be translatable on its own (known labware, required fields).
                 try:
                     translate_step({**step, "step": f"{n} (new step {k})"}, labware_kinds)

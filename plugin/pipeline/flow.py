@@ -1,7 +1,8 @@
 """What the command line (pipeline.py), the demo server and the Claude skill all do with a protocol that passed:
 write it to healed/, review it, and hand it on.
 
-Nothing is written unless the protocol passes the simulator and does what its SOP requires (pipeline/fidelity.py).
+Nothing is written unless the protocol passes the simulator and keeps its SOP's addition volumes (pipeline/fidelity.py);
+the rest of the comparison with the SOP is listed for the scientist's review.
 In AHC mode (target "ahc", pipeline/plr_catalog.py) it must also go to AHC whole: every item on the AHC layout, and
 AHC's own loader willing to load it (pipeline/ahc_check.py). A passing protocol leaves these in healed/:
     <stem>.json             the IR that passed compile and simulate on the instrument's model
@@ -15,7 +16,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from pipeline import fidelity, summary
+from pipeline import fidelity, outcomes, signoff, summary
 from pipeline.ahc_export import load_ahc_types, to_ahc_layout, write_layout
 from pipeline.deck import DEFAULT_DECK
 from pipeline.deck_view import deck_view
@@ -42,7 +43,8 @@ def next_stem(stem: str, healed: Path = HEALED) -> str:
 
 
 class NotFaithful(ValueError):
-    """The protocol passes the simulator but changes what its SOP requires, so it is not written to healed/."""
+    """The protocol passes the simulator but scales an SOP volume, or undoes a decision the scientist approved, so it is
+    not written to healed/."""
 
     def __init__(self, errors: List[str]):
         super().__init__(fidelity.feedback(errors))
@@ -83,6 +85,15 @@ def finish(protocol: Dict[str, Any], deck_config: Dict[str, Any], stem: str, rou
     faithful = fidelity.check(protocol, {lid: spec["kind"] for lid, spec in deck_config["labware"].items()})
     if faithful["errors"]:
         raise NotFaithful(faithful["errors"])
+    held = signoff.guard(protocol)  # a decision the scientist approved, undone since
+    if held:
+        raise NotFaithful(held)
+    # What the deck holds when it ends, against the plan's expectations (pipeline/outcomes.py). The gate above already
+    # simulated it. Expectations the plan states (its operations', or written by hand) hold it back; ones derived
+    # from its SOP additions are reported.
+    outcome = outcomes.check_outcomes(protocol, deck_config, physical=False)
+    if protocol.get("expectations") and outcome["errors"]:
+        raise NotFaithful(outcome["errors"])
     target = target_of(deck_config)
     ahc = load_ahc_types(ROOT, plugins)
     layout, problems, warnings = to_ahc_layout(deck_config, ahc, protocol.get("initial_volumes_ul"))
@@ -131,6 +142,8 @@ def finish(protocol: Dict[str, Any], deck_config: Dict[str, Any], stem: str, rou
         "device_steps": device_steps(protocol, deck_config),
         "fidelity": {**{k: v for k, v in faithful.items() if k != "errors"},
                      "scope": protocol.get("requirements_scope"), "outside_run": protocol.get("outside_run") or []},
+        "outcomes": {k: outcome[k] for k in ("counts", "results", "errors")},
+        "signoff": signoff.summary(protocol),
     }
     report["needs_review"] = summary.review_items(protocol, rounds, report["review"], report["suggestions"], report["ahc"],
                                                   deck_path=deck_path, passed=True, fidelity=report["fidelity"],
