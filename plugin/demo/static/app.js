@@ -417,9 +417,13 @@ function improveBlock(report, runId) {
   const boxes = [];
   if (hints.length) {
     block.append(el("ul", { class: "suggestions" }, ...hints.map((h) => {
+      const tag = h.kind === "practice" ? el("span", { class: "muted", text: h.origin === "adopted" ? "  a practice you chose" : h.origin === "yours" ? "  your practice" : "  automation practice" }) : null;
+      if (!h.request) {  // advice for setting it up and running it, not a change to the plan
+        return el("li", {}, el("span", { "data-tip": h.detail, text: h.title }), tag, el("div", { class: "hint", text: h.detail }));
+      }
       const box = el("input", { type: "checkbox" });
       boxes.push([box, h]);
-      return el("li", {}, el("label", { "data-tip": h.detail }, box, el("span", { text: h.title })));
+      return el("li", {}, el("label", { "data-tip": h.detail }, box, el("span", { text: h.title })), tag);
     })));
   }
   const text = el("textarea", { rows: "2", placeholder: "e.g. use 3 replicate rows instead of 8", "aria-label": "Change to make" });

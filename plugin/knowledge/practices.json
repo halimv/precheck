@@ -1,0 +1,241 @@
+{
+  "about": [
+    "Automation practices: what an automation engineer would tell a scientist about running their protocol on a Hamilton STAR(let). pipeline/practices.py reads them.",
+    "Before drafting, the agent offers the few that are most relevant to the SOP and the scientist's answers ('cue', 'core'); the scientist adopts some, the drafter follows them (pipeline.py --practices), and the report says, for each, whether the drafted protocol follows it ('check').",
+    "After drafting, a practice is matched only against the plan itself ('applies_when': its steps, the reagents it pipettes, its operations), never the SOP's other text. One the plan already follows is not suggested. One with no check is a setup note (a liquid class, a check on site). One with neither 'applies_when' nor 'check' is general advice for the hand-off.",
+    "These are the plugin's. Your own go in ~/.config/precheck/practices.json (or PRECHECK_PRACTICES), private to you, in the same form: an entry there with the same id replaces this one, and {\"id\": ..., \"disabled\": true} turns it off for you. `precheck tool practice_add` writes them."
+  ],
+  "fields": {
+    "id": "Unique name.",
+    "title": "One line, in plain words.",
+    "advice": "What to do, for someone who has not automated a protocol before.",
+    "why": "What goes wrong otherwise.",
+    "applies_when": "Conditions on the plan that must all hold: action (a step's action, or a list), volume_below_ul / volume_above_ul (an aspirate or dispense), matches (a case-insensitive regular expression searched in the names of the reagents the plan pipettes, its labware and its manual instructions), operation (an assay operation the plan uses), multi_dispense (one aspirate feeding several dispenses), device_step, manual_step. A list of condition objects means 'any of these'.",
+    "request": "The change in words, ready to send as a revision; leave out when the practice is not a change to the plan (a liquid class setting, a check to do on site).",
+    "draft": "true: the drafter follows it when the SOP does not say otherwise (for a lab's own habits, e.g. always filter tips).",
+    "source": "Where the practice comes from.",
+    "check": "How to tell from the plan whether it follows the practice (pipeline/practices.CHECKS): source_margin, tip_reuse, filter_tips, mix_before_transfer, small_volume_tips, multi_dispense_samples, suspension_mixed, manual_grouping.",
+    "cue": "Before drafting: a case-insensitive regular expression searched in the SOP and the scientist's answers; a hit makes the practice relevant to offer.",
+    "cue_volume_below_ul": "Before drafting: relevant when the SOP states a volume below this.",
+    "core": "true: relevant to offer for any protocol that moves liquid.",
+    "rank": "Order of importance, 1 first (a source that runs dry before contamination before accuracy before time)."
+  },
+  "practices": [
+    {
+      "id": "hamilton_overaspirates",
+      "title": "The STAR draws more than it dispenses: leave extra in every source",
+      "advice": "Load each reservoir and source well with more than the plan draws: the run's 'drawn' volume plus the container's dead volume plus some margin (10-20%). Never plan to empty a source to its last microliter.",
+      "why": "Hamilton liquid classes aspirate an over-aspirate volume and a blow-out air volume on top of the target, correct small volumes upward along a calibration curve, and keep a transport air gap so the tip does not drip on the way. PreCheck's simulation counts the exact volume; on the real instrument the last aspirations from a source that was loaded exactly come up short, and liquid-level detection can fail on a nearly empty well.",
+      "applies_when": {
+        "action": "aspirate"
+      },
+      "check": "source_margin",
+      "core": true,
+      "rank": 1,
+      "request": "Load every reagent source with at least 10% more than the plan draws, on top of its dead volume.",
+      "source": "Hamilton liquid class parameters (over-aspirate, blow-out and transport air volumes; PyLabRobot's HamiltonLiquidClass)"
+    },
+    {
+      "id": "small_volumes",
+      "title": "Volumes under about 5 uL are where pipetting error grows",
+      "advice": "Use the smallest tip that holds the volume (10 or 50 uL tips), dispense onto the liquid already in the well (surface dispense) rather than into an empty well, and if a step moves less than 1-2 uL, consider an intermediate dilution so every transfer is larger.",
+      "why": "Relative error rises steeply at low volumes: a drop left on the tip is a large fraction of 1 uL. A jet dispense of a tiny volume into an empty well may not leave the tip at all.",
+      "applies_when": {
+        "volume_below_ul": 5
+      },
+      "check": "small_volume_tips",
+      "cue_volume_below_ul": 5,
+      "rank": 4,
+      "request": "For the steps that move less than 5 uL, use the smallest tips that hold the volume and dispense into liquid already in the well.",
+      "source": "General liquid-handling practice"
+    },
+    {
+      "id": "viscous_liquids",
+      "title": "Viscous liquids need slow pipetting",
+      "advice": "Ask for a viscous liquid class for these reagents when the run is set up: slower aspirate and dispense, a longer settling time, and reverse pipetting when accuracy matters. Leave enough time after each aspirate for the liquid to catch up.",
+      "why": "Glycerol stocks (most enzymes), serum, blood, PEG and concentrated detergents flow slowly. At water speeds the tip takes up less than asked and leaves a film behind when it dispenses.",
+      "applies_when": {
+        "matches": "glycerol|\\bserum\\b|\\bblood\\b|\\bPEG\\b|viscous|proteinase|polymerase|master ?mix|enzyme"
+      },
+      "cue": "glycerol|\\bserum\\b|\\bblood\\b|\\bPEG\\b|viscous|proteinase|polymerase|master ?mix|enzyme",
+      "rank": 7,
+      "source": "Hamilton liquid classes (viscous liquid classes); general liquid-handling practice"
+    },
+    {
+      "id": "volatile_liquids",
+      "title": "Ethanol and other volatile liquids drip: pre-wet and keep an air gap",
+      "advice": "Pre-wet the tips (aspirate and dispense the liquid once or twice) before the real aspirate, keep a transport air gap, and move without pauses between aspirate and dispense. Keep the reservoir covered until the step needs it.",
+      "why": "Volatile liquids evaporate into the tip's air space and push liquid out: the tip drips on the way and delivers less. Their low surface tension makes it worse.",
+      "applies_when": {
+        "matches": "ethanol|\\bEtOH\\b|isopropanol|\\bIPA\\b|methanol|acetone|chloroform"
+      },
+      "cue": "ethanol|\\bEtOH\\b|isopropanol|\\bIPA\\b|methanol|acetone|chloroform",
+      "rank": 7,
+      "request": "Pre-wet the tips with the volatile reagent before each transfer of it (one aspirate and dispense back into its reservoir).",
+      "source": "General liquid-handling practice; Hamilton liquid classes for ethanol"
+    },
+    {
+      "id": "foaming_liquids",
+      "title": "Detergent and protein solutions foam: dispense gently",
+      "advice": "Dispense slowly against the wall or onto the liquid surface, mix with fewer and slower cycles, and keep the tip below the surface while mixing. Foam in a well throws off liquid-level detection.",
+      "why": "Lysis buffers, SDS, Tween, Triton and protein or serum solutions foam when jetted or mixed hard. The foam reads as liquid to the level sensor and bubbles end up in the next aspirate.",
+      "applies_when": {
+        "matches": "\\bSDS\\b|tween|triton|detergent|lysis|\\bbuffer (AL|ATL)\\b|\\bBSA\\b|protein|serum"
+      },
+      "cue": "\\bSDS\\b|tween|triton|detergent|lysis|\\bBSA\\b|protein|serum",
+      "rank": 7,
+      "source": "General liquid-handling practice"
+    },
+    {
+      "id": "mix_before_transfer",
+      "title": "Mix well, and with enough volume, before taking from a mixture",
+      "advice": "Mix with about half to most of the well's volume (not more than the tip holds), at least 3-5 cycles, with the tip near the bottom, before aspirating from it. A mixture that is not even carries its error into every later step.",
+      "why": "A few small mixing cycles at the top of a well leave a gradient: the dense liquid added last sits at the bottom.",
+      "applies_when": {
+        "action": "aspirate"
+      },
+      "check": "mix_before_transfer",
+      "core": true,
+      "rank": 3,
+      "request": "Mix each well with at least 5 cycles of about half its volume, tip near the bottom, before liquid is taken from it.",
+      "source": "General liquid-handling practice"
+    },
+    {
+      "id": "serial_dilution_fresh_tips",
+      "title": "In a dilution series, use fresh tips for every transfer",
+      "advice": "Take new tips for each stage's transfer, and mix each stage before it is transferred on. Errors in a serial dilution multiply down the series, so check the first stages most carefully.",
+      "why": "Liquid clinging to the outside and inside of a tip carries the more concentrated stage into the next: in a 10-fold series a small carryover shifts every later concentration.",
+      "applies_when": [
+        {
+          "operation": "serial_dilution"
+        },
+        {
+          "matches": "serial(ly)? dilut"
+        }
+      ],
+      "check": "tip_reuse",
+      "cue": "serial|dilution series|\\b10-fold|\\b1 ?: ?10\\b",
+      "rank": 2,
+      "request": "Use fresh tips for each transfer between dilution stages.",
+      "source": "General liquid-handling practice"
+    },
+    {
+      "id": "multi_dispense_accuracy",
+      "title": "One aspirate feeding several dispenses is faster but less exact",
+      "advice": "Multi-dispensing is fine for a common reagent going into empty wells. For samples, standards, or anything where each well's amount matters, aspirate once per dispense. When multi-dispensing, draw a little extra and discard it, so the first and last dispenses match the rest.",
+      "why": "The first dispense of a multi-dispense is often larger and the last smaller than the rest; Hamilton handles this with a pre- and post-dispense volume that is thrown away.",
+      "applies_when": {
+        "multi_dispense": true
+      },
+      "check": "multi_dispense_samples",
+      "cue": "distribut|aliquot|each well|replicate",
+      "rank": 6,
+      "source": "Hamilton multi-dispense liquid classes; general liquid-handling practice"
+    },
+    {
+      "id": "tips_and_contamination",
+      "title": "Change tips whenever a tip has touched another liquid",
+      "advice": "A tip may be reused for the same reagent into empty wells when it dispenses from above. Once it has been in a well with something else in it, or drawn from another source, it goes to waste before it draws again.",
+      "why": "The channels serve every sample of the run: a tip carries what it touched into the next source, so one sample reaches the next and a reagent trough collects a little of every sample.",
+      "applies_when": {
+        "action": "aspirate"
+      },
+      "check": "tip_reuse",
+      "core": true,
+      "rank": 2,
+      "request": "Use a fresh tip whenever a tip would draw after touching a different liquid.",
+      "source": "General liquid-handling practice"
+    },
+    {
+      "id": "filter_tips",
+      "title": "Filter tips for samples, nucleic acids and cultures",
+      "advice": "Use filter tips for anything with DNA or RNA, PCR setup, cultures and anything infectious.",
+      "why": "Aerosol from the liquid reaches the channel above the tip; the next sample, or a PCR, picks it up.",
+      "applies_when": {
+        "matches": "\\bDNA\\b|\\bRNA\\b|\\bPCR\\b|culture|bacteri|virus|pathogen|infectious|patient|plasma|\\bcfu\\b|lysate|eluate"
+      },
+      "check": "filter_tips",
+      "cue": "\\bDNA\\b|\\bRNA\\b|\\bPCR\\b|culture|bacteri|virus|pathogen|infectious|patient|plasma|\\bCFU\\b",
+      "rank": 3,
+      "request": "Use filter tips for every step that handles the samples.",
+      "source": "General liquid-handling practice"
+    },
+    {
+      "id": "liquid_level_detection",
+      "title": "Liquid-level detection needs a liquid it can sense",
+      "advice": "Capacitive detection (cLLD) works on conductive, water-based liquids. For organic solvents, oils, or very small volumes, set a fixed aspiration height or use pressure-based detection, and say so when the run is set up.",
+      "why": "Without a signal the channel either reports no liquid and stops the run, or plunges to the bottom. Foam and bubbles give false readings.",
+      "applies_when": {
+        "matches": "ethanol|isopropanol|methanol|acetone|chloroform|\\boil\\b|DMSO|hexane|phenol"
+      },
+      "cue": "ethanol|isopropanol|methanol|acetone|chloroform|\\boil\\b|DMSO|hexane|phenol",
+      "rank": 7,
+      "source": "Hamilton STAR liquid-level detection (cLLD, pLLD)"
+    },
+    {
+      "id": "suspensions_settle",
+      "title": "Cells and beads settle: resuspend just before each aspirate",
+      "advice": "Mix the source right before taking from it, every time, not only at the start. Use slow flow rates for cells (and wide-bore tips for fragile ones).",
+      "why": "Cells and magnetic beads sink within minutes; the first wells get more than the last. Fast pipetting shears fragile cells.",
+      "applies_when": {
+        "matches": "\\bcells?\\b|culture|bead|suspension"
+      },
+      "check": "suspension_mixed",
+      "cue": "\\bcells?\\b|culture|bead|suspension|resuspend",
+      "rank": 5,
+      "request": "Mix each cell or bead suspension immediately before every aspirate from it.",
+      "source": "General liquid-handling practice"
+    },
+    {
+      "id": "evaporation_long_runs",
+      "title": "Long or heated steps lose liquid to evaporation",
+      "advice": "Seal or lid plates during incubations and long waits, keep small volumes out of the open as long as possible, and add volatile reagents last.",
+      "why": "An uncovered 96-well plate at 37-56 °C loses several microliters per well per hour, which shifts concentrations in small volumes.",
+      "applies_when": [
+        {
+          "device_step": true
+        },
+        {
+          "matches": "incubat|overnight|\\b[0-9]+ ?h(ours?)?\\b"
+        }
+      ],
+      "cue": "incubat|overnight",
+      "rank": 9,
+      "source": "General liquid-handling practice"
+    },
+    {
+      "id": "manual_steps_pause",
+      "title": "Every manual step is a pause the operator must be present for",
+      "advice": "Group the manual steps so the operator comes back as few times as possible, and write each instruction so someone who did not plan the run could do it.",
+      "why": "The robot waits at each manual step; a run with several spread out ties the operator to the instrument for its whole length.",
+      "applies_when": {
+        "manual_step": true
+      },
+      "check": "manual_grouping",
+      "cue": "centrifug|\\bspin\\b|by hand|manually|weigh|mince",
+      "rank": 8,
+      "source": "General lab automation practice"
+    },
+    {
+      "id": "first_runs",
+      "title": "Before real samples: a simulation, then a water run",
+      "advice": "After PreCheck's simulation passes, run the protocol once with water (with a dye, if you want to see where liquid goes) on the real deck, and weigh or measure a few wells. Only then use real samples and reagents.",
+      "why": "The simulation checks volumes, geometry and order. It does not know how your liquids behave, whether the labware sits flat, or whether the deck was loaded as planned.",
+      "source": "General lab automation practice"
+    },
+    {
+      "id": "check_critical_volumes",
+      "title": "Measure the volumes that matter most",
+      "advice": "For a critical reagent or a small volume, check what the robot actually delivers by weighing a plate before and after (1 uL of water is 1 mg), or with a dye and a plate reader. Ask for a calibrated liquid class if it is off.",
+      "why": "Default liquid classes are made for water-like liquids; a different liquid can be off by several percent.",
+      "source": "General lab automation practice (gravimetric verification)"
+    },
+    {
+      "id": "plate_layout_columns",
+      "title": "Lay samples out in columns so all 8 channels work at once",
+      "advice": "Put samples down a column (A-H) and reagents in troughs that all 8 channels can reach together. A layout by rows makes the robot work one channel at a time.",
+      "why": "The 8 channels move together in a column; eight samples in a column take one move where eight in a row take eight.",
+      "source": "General lab automation practice"
+    }
+  ]
+}

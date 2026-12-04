@@ -391,6 +391,11 @@ def suggestions(protocol: Dict[str, Any], deck_config: Dict[str, Any], root: Pat
             i += 2 * len(pairs)
         else:
             i += 1
+
+    # 4. Automation practices the plan does not follow: the ones the scientist adopted first, then the few most
+    # important others (pipeline/practices.py). One it already follows is not suggested.
+    from pipeline import practices
+    out += practices.as_suggestions(protocol, deck_config)
     return out
 
 
@@ -445,7 +450,12 @@ def render(r: Dict[str, Any], hints: Optional[List[Dict[str, Any]]] = None) -> s
     if hints is not None:
         lines += ["", "Suggestions (improvements, not errors):" if hints else "Suggestions: none."]
         for n, h in enumerate(hints, 1):
-            lines += [f"  {n}. {h['title']}", f"     {h['detail']}"]
+            tag = {"plugin": " [automation practice]", "yours": " [your practice]",
+                   "adopted": " [a practice you chose]"}.get(h.get("origin"), "") \
+                if h.get("kind") == "practice" else ""
+            lines += [f"  {n}. {h['title']}{tag}", f"     {h['detail']}"]
+            if h.get("kind") == "practice" and not h.get("request"):
+                lines.append("     (Advice for setting up and running it: not a change to the plan.)")
     return "\n".join(lines)
 
 

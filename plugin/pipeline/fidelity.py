@@ -30,7 +30,7 @@ What a ratio or concentration does to the liquid is checked as an outcome (pipel
 Nothing scales a volume. A plan that cannot fit the SOP's volumes on the robot uses larger labware, splits an addition
 into several dispenses, or hands that addition to the operator as a manual step. Only the scientist may change an SOP
 quantity: a "deviations" entry is accepted when its "approved" text is the scientist's own words from a revision request
-(pipeline.py --revise), and the report lists it.
+(pipeline.py --revise) or from their answers before drafting ("briefing", pipeline.py --answers), and the report lists it.
 """
 
 import re
@@ -168,7 +168,8 @@ def _tags(step: Dict[str, Any]) -> List[str]:
 def _approved_deviations(protocol: Dict[str, Any], ids: set, errors: List[str],
                          extra_notes: Tuple[str, ...] = ()) -> Dict[str, Dict[str, Any]]:
     """The plan's deviations that the scientist asked for; any other one is an error."""
-    notes = [_alnum(r.get("note", "")) for r in protocol.get("revisions") or []] + [_alnum(n) for n in extra_notes]
+    notes = ([_alnum(r.get("note", "")) for r in protocol.get("revisions") or []] + [_alnum(n) for n in extra_notes]
+             + [_alnum(b.get("answer", "")) for b in protocol.get("briefing") or [] if isinstance(b, dict)])
     out = {}
     for d in protocol.get("deviations") or []:
         rid = d.get("sop") if isinstance(d, dict) else None

@@ -57,13 +57,13 @@ from pipeline import diagnostics, proposals
 from pipeline.deck import DeckError, deck_config_for, load_deck_config
 from pipeline.plr_catalog import starting_deck, target_of
 from pipeline.design_review import render
-from pipeline import runs, summary
+from pipeline import events, practices, runs, summary
 from pipeline.flow import NotAHCReady, NotFaithful, NotPassing, finish, next_stem, result_summary
 from pipeline.plr_catalog import DEFAULT_TARGET, TARGETS, TO_AHC
 from pipeline.instrument import InstrumentError, load_instrument
 from pipeline.instrument import use as use_ground_truth
 from pipeline.self_heal import CLAUDE_LADDER, CLAUDE_MODEL, SelfHealer, heal_with_ladder, ir_diff
-from pipeline.stage0_drafter import DraftError, draft, read_source, revise
+from pipeline.stage0_drafter import load_briefing, DraftError, draft, read_source, revise
 from pipeline.stage4_visualizer import visualize_protocol
 
 from pipeline import paths  # noqa: E402
@@ -113,13 +113,18 @@ def heal(protocol, protocol_file, deck_config, args):
           else "the generic ChatterBox (the deck names no instrument)")
     banner(f"Compile + simulate + self-healing with {' -> '.join(models)}")
     print(f"(simulating on {on}; feedback: {args.feedback}, up to {args.max_rounds} repair rounds per model)")
+    events.emit("heal_start", protocol=paths.in_work(protocol_file), models=[m or args.healer for m in models],
+                max_rounds=args.max_rounds, simulated_on=on)
 
     def tier_done(tier):
         print(f"\n[{tier['model']}] {tier['status']} after {max(len(tier['rounds']) - 1, 0)} round(s)")
+        events.emit("tier", model=tier["model"], status=tier["status"], rounds=max(len(tier["rounds"]) - 1, 0),
+                    cost_usd=tier.get("cost_usd", 0.0))
 
     result, tiers = heal_with_ladder(protocol, deck_config, str(out_dir), args.max_rounds, models=models,
                                      healer=args.healer, feedback_mode=args.feedback,
-                                     escalate_after=args.escalate_after or None, on_tier=tier_done)
+                                     escalate_after=args.escalate_after or None, on_tier=tier_done,
+                                     on_event=lambda kind, data: events.emit(kind, **data))
     rounds = [dict(r, model=tier["model"]) for tier in tiers for r in tier["rounds"]]
     (out_dir / "heal_log.json").write_text(json.dumps({"tiers": [{"model": x["model"], "status": x["status"]} for x in tiers],
                                                        "rounds": rounds}, indent=2))
@@ -159,7 +164,10 @@ async def watch_and_ask(protocol, deck_config, name, hints, visualize):
             await session.stop()
     numbers = [int(n) for n in answer.replace(",", " ").split()] if answer.replace(",", " ").replace(" ", "").isdigit() else []
     if numbers and all(1 <= n <= len(hints) for n in numbers):
-        return " ".join(hints[n - 1]["request"] for n in numbers)
+        asked = [hints[n - 1]["request"] for n in numbers if hints[n - 1].get("request")]
+        if len(asked) < len(numbers):
+            print("(Advice that is not a change to the plan is left out of the revision.)")
+        return " ".join(asked)
     return answer
 
 
@@ -211,6 +219,8 @@ def main():
     if sys.argv[1:2] == ["tool"]:  # an agent's tool call (pipeline/tools.py): JSON in, JSON out
         from pipeline.tools import main as tool_main
         sys.exit(tool_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["watch"]:  # follow a run's events as they happen (pipeline/events.py)
+        sys.exit(events.main(sys.argv[2:]))
     if sys.argv[1:2] == ["mcp"]:  # the same tools as an MCP server on stdio (pipeline/mcp_server.py, .mcp.json)
         from pipeline.mcp_server import serve
         sys.exit(serve())
@@ -248,6 +258,16 @@ def main():
     truth.add_argument("--deck", default=None,
                        help="Deck to draft on: a VENUS .lay or a deck config (default: the instrument's layout)")
     parser.add_argument("--claude-model", default=None, help="Model for the Claude CLI draft and revisions (default: the CLI's)")
+    parser.add_argument("--events", default=None,
+                        help="Write the run's progress here, one JSON event per line, to follow with `precheck watch "
+                             "<file>` (default: build/events/<time>.jsonl)")
+    parser.add_argument("--answers", default=None, metavar="FILE",
+                        help="The scientist's answers to the questions asked before drafting: a JSON list of "
+                             "{\"question\", \"answer\"} (their words). The drafter follows them, and each is recorded "
+                             "as a decision they approved")
+    parser.add_argument("--practices", default=None, metavar="IDS",
+                        help="The automation practices the scientist chose to follow, by id, comma-separated (see "
+                             "`precheck tool practices`). The drafter follows them; the report says whether it did")
     parser.add_argument("--draft-only", action="store_true", help="Stop after writing the draft IR to drafts/")
     parser.add_argument("--output", default=str(paths.BUILD), help="Directory for per-round work files (default: build/ in the working folder)")
     parser.add_argument("--heal", action="store_true", help="With --protocol: repair it if it fails")
@@ -273,6 +293,14 @@ def main():
     parser.add_argument("--visualize", action="store_true",
                         help="With --yes or --protocol: replay the passing protocol in the 3D viewer and keep it open")
     args = parser.parse_args()
+    import datetime
+    import os
+    log = Path(args.events) if args.events else paths.BUILD / "events" / f"{datetime.datetime.now():%Y%m%d-%H%M%S}.jsonl"
+    log = events.configure(log if log.is_absolute() else WORK / log)
+    print(f"Progress, as it happens: precheck watch {paths.in_work(log)}", flush=True)
+    events.emit("start", pid=os.getpid(), target=args.target, events=paths.in_work(log),
+                what=(f"revise {args.revise[0]}: {args.revise[1]}" if args.revise else f"move {args.to_ahc} to AHC"
+                      if args.to_ahc else args.input if args.input else f"check {args.protocol}")[:200])
 
     try:
         use_ground_truth(args.instrument, args.labware)
@@ -303,7 +331,17 @@ def main():
                 d = revise_draft(previous, previous_file.stem, note, base_deck, deck_file, args)
             else:
                 banner("Stage 0: drafting the IR with the Claude CLI, then building its deck from the labware library")
-                d = draft(args.input, base_deck, deck_file=deck_file, model=args.claude_model)
+                briefing = load_briefing(args.answers) if args.answers else None
+                if briefing:
+                    print(f"The scientist's answers before drafting: {len(briefing)} ({args.answers})")
+                    events.emit("briefing", answers=briefing)
+                adopted = practices.adopt([i.strip() for i in args.practices.split(",") if i.strip()]) \
+                    if args.practices else None
+                if adopted:
+                    print(f"Practices to follow: {', '.join(a['title'] for a in adopted)}")
+                    events.emit("practices", adopted=[a["title"] for a in adopted])
+                d = draft(args.input, base_deck, deck_file=deck_file, model=args.claude_model, briefing=briefing,
+                          adopted=adopted)
                 report_draft(d)
             spent["drafting"] += d.cost_usd
             protocol, protocol_file = d.protocol, d.path
@@ -315,7 +353,7 @@ def main():
             with open(protocol_file) as f:
                 protocol = yaml.safe_load(f)
             base_deck = None
-    except (DraftError, DeckError, OSError, json.JSONDecodeError) as e:
+    except (DraftError, DeckError, OSError, json.JSONDecodeError, practices.PracticeError) as e:
         sys.exit(f"\n[stage 0] {e}")
 
     while True:
@@ -350,6 +388,7 @@ def main():
                                       [dict(r, model=tier["model"]) for tier in tiers for r in tier["rounds"]],
                                       tiers, False, failed_text, None)
                 print(f"Summary of the failed run (nothing written to healed/): {paths.in_work(failed)}")
+                events.emit("gave_up", summary=paths.in_work(failed))
                 print(f"Run record: {paths.in_work(run_dir)}")
                 sys.exit(1)
             passing = result.protocol
@@ -366,7 +405,15 @@ def main():
             report = finish(passing, deck_config, stem, rounds, status=result.status if args.heal else "PASSED",
                             tiers=tiers if args.heal else [], cost={k: round(v, 4) for k, v in spent.items()})
         except (NotPassing, NotFaithful, NotAHCReady) as e:  # the gate says no: nothing is written
+            events.emit("not_written", reason=str(e))
             sys.exit(f"\n{e}")
+        out = report.get("outcomes") or {}
+        events.emit("passed", ir=report["files"]["ir"], report=report["files"]["report"], steps=report["steps"],
+                    outcomes=out.get("counts") or {}, advisories=len(report["fidelity"].get("advisories") or []),
+                    open_questions=len((report.get("signoff") or {}).get("open") or []),
+                    practices={s: sum(p["status"] == s for p in report["practices"]["adopted"])
+                               for s in ("followed", "not followed", "not checkable")},
+                    cost_usd=report["cost_usd"]["total"])
         run_dir = runs.record(
             stem, _source(args, protocol_file), passing,
             [dict(r, model=tier["model"]) for tier in tiers for r in tier["rounds"]] if args.heal else [],
@@ -380,6 +427,7 @@ def main():
 
         banner("For your review")
         print(render(report["review"], hints))
+        print(practices_text(report["practices"]))
         print(f"\nPassing IR:          {report['files']['ir']}\nPLR Hamilton script: {report['files']['script']}")
 
         if not interactive:
@@ -419,7 +467,25 @@ def revise_draft(current, current_stem, note, base_deck, deck_file, args):
     return d
 
 
+def practices_text(a):
+    """The practices part of the review, for the terminal."""
+    lines = []
+    if a["adopted"]:
+        lines.append("\nPractices you chose:")
+        for p in a["adopted"]:
+            lines.append(f"  - {p['title']}: {p['status']}")
+            lines += [f"      {e}" for e in p.get("evidence") or []]
+    if a["setup_notes"]:
+        lines.append("\nFor setting up the run (the steps cannot show these):")
+        lines += [f"  - {n['title']}" for n in a["setup_notes"]]
+    if a["also_followed"]:
+        lines.append(f"\nAlso follows {len(a['also_followed'])} other practice(s): {', '.join(a['also_followed'])}")
+    return "\n".join(lines)
+
+
 def report_draft(d):
+    events.emit("draft", file=paths.in_work(d.path), steps=len(d.protocol["steps"]), attempts=d.attempts,
+                cost_usd=d.cost_usd, assumptions=len(d.protocol.get("assumptions") or []))
     cost = f", ${d.cost_usd:.3f}" if d.cost_usd else ""
     print(f"\n[stage 0] Draft written to {paths.in_work(d.path)} "
           f"({len(d.protocol['steps'])} steps, {d.attempts} attempt(s){cost})")
@@ -427,4 +493,16 @@ def report_draft(d):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as e:  # every way the run stops says so in its events
+        events.end(e.code)
+        raise
+    except KeyboardInterrupt:
+        events.end(1, "interrupted")
+        raise
+    except BaseException as e:
+        events.end(1, f"{type(e).__name__}: {e}")
+        raise
+    else:
+        events.end(0)

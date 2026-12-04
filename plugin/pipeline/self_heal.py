@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from pipeline import proposals, signoff
+from pipeline.events import describe_edit
 from pipeline.deck import loaded_wells
 from pipeline.diagnostics import rejection_kind
 from pipeline.stage2_compiler import ACTIONS, CompilationError, compile_protocol, translate_step
@@ -661,6 +662,8 @@ class SelfHealer:
             emit("model_reply", {"round": round_num, "reasoning": record["model_reasoning"], "edits": record["edits"],
                                  "knowledge_proposal": record.get("knowledge_proposal")})
             print(f"    model: {record['model_reasoning'][:300]}")
+            for e in record["edits"][:8]:
+                print(f"    proposes: {describe_edit(e)}")
             # Each edit that passes its own checks is kept, so one bad edit doesn't sink a correct one
             # sent with it. Only replace_step can change the experiment, so on an intent violation
             # those are dropped and the rest is kept.
@@ -678,7 +681,7 @@ class SelfHealer:
             if errors:
                 record["edit_errors"] = errors
             if not applied:
-                print(f"    edits rejected: {errors}")
+                print("    edits rejected:" + "".join(f"\n      - {e}" for e in errors))
                 emit("edits", {"round": round_num, "accepted": False, "errors": errors})
                 rejection = "\nYour previous attempt was rejected: " + "; ".join(errors)
                 if failure:
@@ -690,7 +693,7 @@ class SelfHealer:
                 tried.setdefault(failure, []).append(
                     f"round {round_num}: applied ({description.rsplit(' was fixed: ', 1)[-1]})"
                     + (f"; also rejected: {'; '.join(errors)}" if errors else ""))
-            print(f"    applied: {description}" + (f"; rejected: {errors}" if errors else ""))
+            print(f"    applied: {description}" + ("".join(f"\n      rejected: {e}" for e in errors) if errors else ""))
             emit("edits", {"round": round_num, "accepted": True, "description": description,
                            "applied": applied, "errors": errors, "step_count": len(updated["steps"])})
             if errors:

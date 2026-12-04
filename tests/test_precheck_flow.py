@@ -207,7 +207,8 @@ def test_suggestions_are_improvements_the_simulator_does_not_ask_for(protocol, d
     hints = {h["id"]: h for h in design_review.suggestions(protocol, deck_config)}
     assert "liquid_too_shallow" in hints and "'culture'" in hints["liquid_too_shallow"]["title"]
     assert "channels_one_at_a_time" not in hints  # every trough step already uses all 8 channels
-    assert all(h["request"] and h["detail"] for h in hints.values())
+    assert all(h["request"] and h["detail"] for h in hints.values() if h.get("kind") != "practice")
+    assert all(h["detail"] for h in hints.values())  # a practice may be advice only, with no change to request
 
 
 def test_single_channel_runs_into_a_trough_are_suggested_as_one_move(protocol, deck_config):

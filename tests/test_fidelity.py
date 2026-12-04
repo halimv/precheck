@@ -245,3 +245,11 @@ print(json.dumps({{"type": "result", "is_error": False, "result": "```json\\n" +
     assert "gets 72 uL" in sent[2]
     assert d.protocol["requirements"] == REQS and d.protocol["requirements_scope"]["quotes_checked"] is True
     assert {s["volume_ul"] for s in d.protocol["steps"] if s.get("sop") == "R2"} == {180.0}
+
+
+def test_an_answer_before_drafting_approves_a_change_to_an_sop_quantity():
+    p = plan(atl=72)
+    p["deviations"] = [{"sop": "R2", "volume_ul": 72, "approved": "use 72 uL of ATL"}]
+    p["briefing"] = [{"question": "Can the lysis volumes be reduced to fit a plate?",
+                      "answer": "Yes, use 72 uL of ATL, we are short of buffer"}]
+    assert errors(p) == []

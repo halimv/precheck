@@ -16,7 +16,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from pipeline import fidelity, outcomes, signoff, summary, trace
+from pipeline import fidelity, outcomes, practices, signoff, summary, trace
 from pipeline.ahc_export import load_ahc_types, to_ahc_layout, write_layout
 from pipeline.deck import DEFAULT_DECK
 from pipeline.deck_view import deck_view
@@ -146,10 +146,17 @@ def finish(protocol: Dict[str, Any], deck_config: Dict[str, Any], stem: str, rou
         "signoff": signoff.summary(protocol),
         # each SOP requirement to the operations, IR steps and script lines that carry it out (pipeline/trace.py)
         "trace": trace.trace(protocol, deck_config),
+        # the automation practices the scientist chose, followed or not, and the few others it does not follow
+        "practices": practices.assess(protocol, deck_config),
     }
     report["needs_review"] = summary.review_items(protocol, rounds, report["review"], report["suggestions"], report["ahc"],
                                                   deck_path=deck_path, passed=True, fidelity=report["fidelity"],
                                                   target=report["target"])
+    for p in report["practices"]["adopted"]:
+        if p["status"] == "not followed":
+            report["needs_review"].append({"severity": "check", "area": "practices",
+                                           "item": f"A practice you chose is not followed: {p['title']}",
+                                           "detail": "; ".join(p.get("evidence") or [])})
     report["deck_view"] = deck_view(protocol, deck_config, report)
     summary_path = healed / f"{stem}_summary.md"
     summary_path.write_text(summary.markdown(protocol, rounds, tiers or [], report["review"], report["needs_review"],

@@ -219,6 +219,29 @@ def _signoff_reopen(a):
     return {"written": _write(a, p), **signoff.summary(p)}
 
 
+def _practices(a):
+    from pipeline import practices
+    mine = str(practices.personal_file())
+    if a.get("text"):  # before drafting: the few to offer
+        return {**practices.relevant(a["text"], int(a.get("limit") or practices.MAX_OFFER)), "yours_in": mine}
+    if a.get("protocol"):  # after drafting: how the plan stands against them
+        p = _load_protocol(a)
+        return {**practices.assess(p, _deck(a, p)), "hand_off": practices.general(), "yours_in": mine}
+    if a.get("general"):
+        return {"practices": practices.general(), "yours_in": mine}
+    return {"practices": practices.search(a.get("query")), "yours_in": mine}
+
+
+def _practice_add(a):
+    from pipeline import practices
+    return practices.add(a)
+
+
+def _practice_remove(a):
+    from pipeline import practices
+    return practices.remove(a["id"])
+
+
 def _schema(required: List[str], **props: Dict[str, Any]) -> Dict[str, Any]:
     return {"type": "object", "properties": props, "required": required}
 
@@ -289,6 +312,33 @@ TOOLS: Dict[str, Tool] = {t.name: t for t in [
     Tool("signoff_reopen", "The scientist takes an approval back, in their own words.",
          _schema(["protocol", "id", "words"], protocol=PROTOCOL, id={"type": "string"}, words={"type": "string"},
                  out=OUT), _signoff_reopen),
+    Tool("practices", "Automation practices for the Hamilton STAR: the plugin's and the person's own. With 'text' (the "
+         "SOP and the scientist's answers, before drafting): the few most relevant to offer, most important first. With "
+         "'protocol' (a drafted IR): each practice the scientist adopted, followed or not (with evidence and steps), the "
+         "few others it does not follow, setup notes, and the hand-off advice. With 'general': the hand-off advice. "
+         "With 'query': those on a topic. Advise from this, not from memory.",
+         _schema([], text={"type": "string"}, limit={"type": "integer"}, protocol=PROTOCOL, deck=DECK,
+                 general={"type": "boolean"}, query={"type": "string"}), _practices),
+    Tool("practice_add", "Save an automation practice for this person only (private: their own file, outside the "
+         "plugin). Only with their agreement, in the substance they gave. The same id as a plugin practice replaces "
+         "it for them; disabled: true turns that one off.",
+         _schema(["id"], id={"type": "string", "description": "lowercase_with_underscores"},
+                 title={"type": "string"}, advice={"type": "string", "description": "what to do, in plain words"},
+                 why={"type": "string"}, request={"type": "string", "description": "the change to a plan, in words, "
+                                                                                   "if it is one"},
+                 applies_when={"description": "conditions (see the plugin's knowledge/practices.json 'fields'): "
+                                              "action, volume_below_ul, volume_above_ul, matches, operation, "
+                                              "multi_dispense, device_step, manual_step; a list means any of them"},
+                 draft={"type": "boolean", "description": "the drafter follows it unless the SOP says otherwise"},
+                 check={"type": "string", "description": "a built-in check that tells whether a plan follows it: "
+                                                         "source_margin, tip_reuse, filter_tips, mix_before_transfer, "
+                                                         "small_volume_tips, multi_dispense_samples, suspension_mixed, "
+                                                         "manual_grouping"},
+                 cue={"type": "string", "description": "regular expression: offer it before drafting when the SOP "
+                                                       "or answers match"},
+                 source={"type": "string"}, disabled={"type": "boolean"}), _practice_add),
+    Tool("practice_remove", "Remove one of this person's own practices.",
+         _schema(["id"], id={"type": "string"}), _practice_remove),
 ]}
 
 

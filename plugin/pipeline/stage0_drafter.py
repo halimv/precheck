@@ -37,9 +37,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, TextIO
 
 from pipeline import deck_builder
+from pipeline import events
 from pipeline import fidelity
 from pipeline import operations
 from pipeline import paths
+from pipeline import practices
 from pipeline.deck import INSTRUMENT_DECK, ROOT, build_deck, loaded_wells
 from pipeline.labware_limits import labware_limits
 from pipeline.setup_guide import nominal_tip_ul
@@ -359,8 +361,59 @@ def available(base_deck: Dict[str, Any], root: Path = ROOT) -> Dict[str, str]:
     return {"deck": "; ".join(on_deck) or "nothing", "library": "; ".join(parts)}
 
 
+BRIEFING_TEXT = """
+
+# The scientist's answers, given before drafting
+The scientist answered these questions about the protocol before you drafted it. Their answers are decisions, not \
+assumptions: follow each one, and do not list it in "assumptions" (record there only choices nobody answered). When an \
+answer changes an SOP quantity (a volume, a ratio, a count), add a "deviations" entry for it with "approved" quoting the \
+answer word for word.
+{answers}
+"""
+
+
+def load_briefing(path: str) -> List[Dict[str, Any]]:
+    """The scientist's answers to the questions asked before drafting: a JSON list of {"question", "answer"} (and
+    "choice" when the answer picked an option). The answer is their own words, kept verbatim."""
+    items = json.loads(Path(path).read_text())
+    if not isinstance(items, list) or not all(isinstance(i, dict) and str(i.get("question") or "").strip()
+                                              and str(i.get("answer") or "").strip() for i in items):
+        raise DraftError(f"{path}: the answers are a JSON list of {{\"question\": ..., \"answer\": "
+                         "\"<the scientist's words>\"}")
+    return [{k: str(i[k]).strip() for k in ("question", "answer", "choice") if i.get(k)} for i in items]
+
+
+def briefing_text(briefing: List[Dict[str, Any]]) -> str:
+    if not briefing:
+        return ""
+    return BRIEFING_TEXT.format(answers="\n".join(f"- Q: {b['question']}\n  A: {b['answer']}" for b in briefing))
+
+
+def record_briefing(plan: Dict[str, Any], briefing: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Keep the answers in the IR ("briefing", which also lets an answer approve a deviation, pipeline/fidelity.py),
+    and record each as a decision the scientist approved in their own words (pipeline/signoff.py)."""
+    from pipeline import signoff
+    if not briefing:
+        return plan
+    plan["briefing"] = briefing
+    asked = {i.get("question") for i in signoff.items(plan)}
+    for b in briefing:
+        if b["question"] in asked:
+            continue
+        plan, iid = signoff.ask(plan, b["question"])
+        plan = signoff.approve(plan, iid, b["answer"], None)
+        for item in plan["signoff"]:
+            if item["id"] == iid:
+                item["source"] = "asked before drafting"
+                if b.get("choice"):
+                    item["choice"] = b["choice"]
+    return plan
+
+
 def build_prompt(source_text: str, base_deck: Dict[str, Any], pdf: Optional[Path] = None,
-                 requirements: Optional[List[Dict[str, Any]]] = None) -> str:
+                 requirements: Optional[List[Dict[str, Any]]] = None,
+                 briefing: Optional[List[Dict[str, Any]]] = None,
+                 adopted: Optional[List[Dict[str, Any]]] = None) -> str:
     devices = devices_of(base_deck)
     has_devices = bool(devices)
     actions = ACTIONS if has_devices else tuple(a for a in ACTIONS if a not in ("empty", "incubate", "shake"))  # manual stays
@@ -373,7 +426,8 @@ def build_prompt(source_text: str, base_deck: Dict[str, Any], pdf: Optional[Path
     extended += TARGET_TEXT.get(base_deck.get("catalog"), "")
     ops = OPERATIONS_TEXT.format(catalogue=operations.prompt_text(list(allowed_operations(devices))))
     return PROMPT.format(**available(base_deck), well_min=30, actions=", ".join(actions),
-                         extended=extended, operations=ops, requirements=reqs, source=source)
+                         extended=extended, operations=ops, requirements=reqs, source=source) \
+        + practices.drafting_text(adopted) + briefing_text(briefing or [])
 
 
 def allowed_operations(devices: tuple) -> tuple:
@@ -413,6 +467,7 @@ def extract_requirements(src: Dict[str, Any], model: Optional[str] = None, out: 
                 return {"scope": spec.get("scope") or {}, "requirements": spec["requirements"],
                         "quotes_checked": bool(src["text"]), "cost_usd": cost}
             out.write(f"\n[requirements] attempt {attempt} not usable: {'; '.join(errors)}\n")
+            events.emit("requirements_rejected", attempt=attempt, errors=errors)
             if not session:
                 break
             prompt = ("These requirements do not match the protocol: " + "; ".join(errors) +
@@ -641,6 +696,8 @@ def _ask_for_plan(prompt: str, base_deck: Dict[str, Any], model: Optional[str], 
                         plan = expand_operations(plan, resolution.deck_config)
                         out.write(f"\n[operations] {len(plan['operations'])} operation(s) expanded into "
                                   f"{len(plan['steps'])} steps\n")
+                        events.emit("operations", attempt=attempt, operations=len(plan["operations"]),
+                                    steps=len(plan["steps"]))
                         errors = structural_errors(plan, devices_of(base_deck))  # the expanded steps compile
                 checked = not errors and (resolution is None or resolution.ok)
                 unfaithful = fidelity_errors(plan, requirements or [], revisions, note) if checked else []
@@ -648,10 +705,12 @@ def _ask_for_plan(prompt: str, base_deck: Dict[str, Any], model: Optional[str], 
                 errors, unfaithful = [str(e)], []
             if errors:
                 out.write(f"\n[draft] attempt {attempt} not usable: {'; '.join(errors)}\n")
+                events.emit("draft_rejected", attempt=attempt, reason="structure", errors=errors)
                 next_prompt = RETRY.format(errors="; ".join(errors))
             elif unfaithful:
                 errors = unfaithful
                 out.write(f"\n[fidelity] attempt {attempt} changes the experiment:\n" + "\n".join(f"  - {e}" for e in errors) + "\n")
+                events.emit("draft_rejected", attempt=attempt, reason="fidelity", errors=errors)
                 next_prompt = RETRY.format(errors=fidelity.feedback(errors))
             else:
                 if resolution is None:
@@ -661,6 +720,8 @@ def _ask_for_plan(prompt: str, base_deck: Dict[str, Any], model: Optional[str], 
                 deck_rounds += 1
                 errors = [f"no labware for {', '.join(resolution.unresolved)}"]
                 out.write(f"\n[deck] attempt {attempt}: no real labware for some needs:\n{resolution.feedback()}\n")
+                events.emit("draft_rejected", attempt=attempt, reason="deck",
+                            errors=[x for x in resolution.feedback().splitlines() if x.strip()])
                 next_prompt = UNRESOLVED.format(feedback=resolution.feedback())
             if not session:
                 break
@@ -697,19 +758,29 @@ def draft(
     drafts_dir: Path = DRAFTS,
     decks_dir: Path = DECKS,
     stem: Optional[str] = None,
+    briefing: Optional[List[Dict[str, Any]]] = None,
+    adopted: Optional[List[Dict[str, Any]]] = None,
 ) -> Draft:
     """Draft an IR for `source` (a PDF/text path or the protocol text), build its deck on `base_deck` (the deck on
-    the STARlet, `deck_file`) from the labware library, and write both."""
+    the STARlet, `deck_file`) from the labware library, and write both. `briefing` is the scientist's answers to the
+    questions asked before drafting (load_briefing); `adopted` the automation practices they chose to follow
+    (pipeline/practices.adopt)."""
     src = read_source(source)
     if not src["text"] and not src["pdf"]:
         raise DraftError("The protocol text is empty.")
     out.write("Reading what the protocol requires (its own Claude session, which knows nothing of the robot)\n")
     reqs = extract_requirements(src, model, out)
     out.write(f"\n{len(reqs['requirements'])} requirements:\n{fidelity.prompt_lines(reqs['requirements'])}\n\n")
-    prompt = build_prompt(src["text"], base_deck, src["pdf"], reqs["requirements"])
+    events.emit("requirements", scope=reqs.get("scope"), requirements=[
+        {k: r.get(k) for k in ("id", "kind", "what", "volume_ul", "quote")} for r in reqs["requirements"]])
+    prompt = build_prompt(src["text"], base_deck, src["pdf"], reqs["requirements"], briefing, adopted)
+    answers = tuple(b["answer"] for b in briefing or [])  # an answer may approve a change to an SOP quantity
     plan, resolution, replies, cost, deck_rounds = _ask_for_plan(prompt, base_deck, model, out, max_attempts,
-                                                                 src["pdf"], src["name"], reqs["requirements"])
-    plan = normalize(plan, src, deck_file, reqs)
+                                                                 src["pdf"], src["name"], reqs["requirements"],
+                                                                 note=" ".join(answers))
+    plan = record_briefing(normalize(plan, src, deck_file, reqs), briefing or [])
+    if adopted:
+        plan["practices_adopted"] = adopted  # checked on the drafted protocol (pipeline/practices.assess)
     return _save(plan, resolution, replies, cost + reqs["cost_usd"], drafts_dir, decks_dir, stem or _stem(plan), deck_rounds)
 
 
@@ -740,7 +811,8 @@ def revise(
     source = current.get("source") or {"name": current_name, "text": ""}
     history = current.get("revisions", [])
     # the scientist's decisions (pipeline/signoff.py) are not the drafter's to edit: carried over below, as they are
-    hidden = ("source", "revisions", "deck_config", "requirements", "requirements_scope", "signoff")
+    hidden = ("source", "revisions", "deck_config", "requirements", "requirements_scope", "signoff", "briefing",
+              "practices_adopted")
     plan_only = {k: v for k, v in current.items() if k not in hidden}
     by_ops = isinstance(current.get("operations"), list) and bool(current["operations"])
     if by_ops:  # the operations are the plan; the steps and their expectations are made from them again
@@ -752,8 +824,10 @@ def revise(
             plan_only["expectations"] = hand
     earlier = "".join(f"\n- {r['note']}" for r in history)
     requirements = current.get("requirements") or []
+    briefing = current.get("briefing") or []
+    adopted = current.get("practices_adopted") or []
     prompt = build_prompt(source["text"] or "(Not available; work from the current plan.)", base_deck,
-                          requirements=requirements)
+                          requirements=requirements, briefing=briefing, adopted=adopted)
     prompt += REVISE.format(
         current=json.dumps(plan_only, indent=1), note=note,
         history=f" Changes the scientist already asked for:{earlier}" if history else "")
@@ -761,7 +835,8 @@ def revise(
         prompt += REVISE_OPERATIONS
     plan, resolution, replies, cost, deck_rounds = _ask_for_plan(prompt, base_deck, model, out, max_attempts,
                                                                  name=current_name, requirements=requirements,
-                                                                 revisions=history, note=note)
+                                                                 revisions=history,
+                                                                 note=" ".join([note] + [b["answer"] for b in briefing]))
     scope = dict(current.get("requirements_scope") or {})
     kept = ({"requirements": requirements, "quotes_checked": scope.pop("quotes_checked", True), "scope": scope}
             if requirements else None)
@@ -769,4 +844,8 @@ def revise(
     plan["revisions"] = history + [{"note": note, "from": current_name}]
     if current.get("signoff"):  # an approved value the revision changed holds it back (pipeline/flow.py)
         plan["signoff"] = copy.deepcopy(current["signoff"])
+    if briefing:
+        plan["briefing"] = copy.deepcopy(briefing)
+    if adopted:
+        plan["practices_adopted"] = copy.deepcopy(adopted)
     return _save(plan, resolution, replies, cost, drafts_dir, decks_dir, stem or _stem(plan), deck_rounds)
