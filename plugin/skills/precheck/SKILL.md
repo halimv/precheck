@@ -168,7 +168,8 @@ the named product is there (`named`) or only a `substitute`, and a `target` with
   the product itself. Ask which they want: PreCheck alone with the named product, or their deck with the stand-in
   (then the stand-in is a substitute they must agree to, and the plan file's target is `lab`).
 
-So the simulator follows the labware there is. Open the picture in its `show` with the Read tool: every item's labware
+So the simulator follows the labware there is. **Always open the picture in its `show` with the Read tool before
+asking anything about the labware** (each time `labware_plan` answers with one): every item's labware
 for the target, drawn from the model the simulator would use (from above, and a cut through one well or tube with
 its depth and bottom), each marked as the product they named, a stand-in for it, or chosen by size. A bottom the model
 does not have is drawn dashed and called unknown: say so when it matters (a pellet, a buffy coat), rather than
@@ -340,9 +341,10 @@ minutes.
 
 ## 3. Show the scientist what to review
 
-**Every passed run, and every revision, ends with the replay offer** ("Then offer to watch it run", below): the
-last thing in the message that reports the result is that question. Never end the turn on a passed protocol without
-it, however short the summary.
+**Every passed run, and every revision, shows the deck pictures and ends with the replay offer.** However short the
+summary, it always has item 5 below (call `deck_preview` with `protocol` `<files.ir>` and open each file in its `show`
+with the Read tool, so the scientist sees the deck and the labware they must place), and the last thing in the message
+is the question in "Then offer to watch it run", below. Never end the turn on a passed protocol without both.
 
 From the report, briefly and in this order:
 

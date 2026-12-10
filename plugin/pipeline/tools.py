@@ -430,7 +430,11 @@ def call(name: str, args: Dict[str, Any]) -> Any:
     missing = [k for k in TOOLS[name].params.get("required", []) if k not in args]
     if missing:
         raise ValueError(f"{name} needs {', '.join(missing)}")
-    return TOOLS[name].run(args)
+    result = TOOLS[name].run(args)
+    if isinstance(result, dict) and result.get("show"):  # pictures are for the scientist: say so first, where it is read
+        result = {"next": "Open each file in 'show' with the Read tool now, so the scientist sees the picture in the "
+                          "chat, then describe it in a line or two.", **result}
+    return result
 
 
 def main(argv: List[str]) -> int:
