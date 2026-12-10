@@ -73,6 +73,13 @@ def test_labware_info_gives_the_numbers_a_plan_needs():
         geometry.labware_info("no_such_labware", DECK)
 
 
+def test_labware_info_reads_a_name_from_the_labs_venus_library():
+    rack = geometry.labware_info("Car24_Cup17x75")  # a VENUS tube rack, in neither PyLabRobot nor AHC
+    assert rack["kind"] == "plate" and rack["wells"] == 24 and 11000 < rack["well_capacity_ul"] < 11300
+    assert rack["source"].startswith("VENUS ML_STAR/Car24_Cup17x75.rck")
+    assert geometry.labware_info("ml_star/car24_cup17x75.rck")["wells"] == 24
+
+
 def test_fits_says_eight_channels_do_not_go_into_a_tube():
     tube = geometry.fits(DECK, "eppendorf_tube_1500uL_Vb", 100, channels=8)
     assert not tube["ok"] and any("only 1 channel" in p for p in tube["problems"])

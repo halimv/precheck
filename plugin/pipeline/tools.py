@@ -302,8 +302,9 @@ OUT = {"type": "string", "description": "where to write the changed protocol (de
 TOOLS: Dict[str, Tool] = {t.name: t for t in [
     Tool("labware_info", "What a piece of labware is in the numbers a plan needs: capacity, size, how many channels fit "
          "at once, tip volume, a plate well's usable range, how deep a volume stands. Ask before choosing labware.",
-         _schema(["labware"], labware={"type": "string", "description": "a labware ID on the deck or a PyLabRobot "
-                                                                         "type name"},
+         _schema(["labware"], labware={"type": "string", "description": "a labware ID on the deck, a PyLabRobot "
+                                                                         "type name, or a name from the lab's VENUS "
+                                                                         "labware library (Car24_Cup17x75)"},
                  protocol=PROTOCOL, deck=DECK,
                  sketch={"type": "boolean", "description": "also draw it from its model (from above, and a cut "
                                                            "through one well or tube with its bottom), as a PNG to "

@@ -90,7 +90,37 @@ def _resource(name: str, deck_config: Optional[Dict[str, Any]]) -> tuple:
     try:
         return factory_of(name)(name=name), f"PyLabRobot type {name} (not on this deck)"
     except Exception as e:
-        raise KeyError(f"'{name}' is neither labware on this deck nor a PyLabRobot type: {e}") from None
+        found = _venus_resource(name)
+        if found is not None:
+            return found
+        raise KeyError(f"'{name}' is neither labware on this deck, a PyLabRobot type, nor in the lab's VENUS labware "
+                       f"library: {e}") from None
+
+
+def _venus_resource(name: str) -> Optional[tuple]:
+    """A labware name from the lab's VENUS library (Car24_Cup17x75, ML_STAR/Car24_Cup17x75.rck, any case), built from
+    its definition file: a rack (.rck) as a plate whose wells are its positions, a carrier (.tml) as a carrier."""
+    from pipeline import venus_labware
+    try:
+        index = venus_labware._index(str(ROOT))
+    except OSError:
+        return None
+    key = name.replace("\\", "/").lower().removeprefix("labware/")
+    hits = [rel for rel in index if rel == key] or [
+        rel for rel in index if Path(rel).stem == Path(key).stem and Path(rel).suffix in (".rck", ".tml")
+        and (not Path(key).suffix or Path(rel).suffix == Path(key).suffix)]
+    if not hits:
+        return None
+    rel = sorted(hits, key=lambda r: (not r.startswith("ml_star/"), not r.endswith(".rck"), r))[0]
+    path = index[rel]
+    shown = str(path.relative_to(Path(ROOT) / venus_labware.LIBRARY))
+    try:
+        if path.suffix.lower() == ".tml":
+            return venus_labware.make_carrier(path, name), f"VENUS {shown} (the lab's labware library, a carrier)"
+        return venus_labware.make_plate(path, name, ROOT), (f"VENUS {shown} (the lab's labware library; a rack, "
+                                                            "each well one of its positions)")
+    except Exception:  # a definition this reader does not build: say it is not found rather than guess
+        return None
 
 
 def labware_info(name: str, deck_config: Optional[Dict[str, Any]] = None, root: Path = ROOT) -> Dict[str, Any]:
