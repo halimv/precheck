@@ -175,6 +175,7 @@ def lines(ev: Dict[str, Any]) -> List[str]:
             out.append(f"    practices you chose: {pr.get('followed', 0)} followed, {pr.get('not followed', 0)} not "
                        f"followed, {pr.get('not checkable', 0)} not checkable from the steps")
         out.append(f"    report: {ev.get('report')}")
+        out.append(f"    next: offer the scientist the 3D replay of it: precheck view {ev.get('ir')}")
         return out
     if k == "end":
         return [f"Finished{'' if not ev.get('code') else ' (stopped)'}" + (f": {_short(ev['message'], 300)}" if ev.get("message") else "")]

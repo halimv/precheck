@@ -340,6 +340,10 @@ minutes.
 
 ## 3. Show the scientist what to review
 
+**Every passed run, and every revision, ends with the replay offer** ("Then offer to watch it run", below): the
+last thing in the message that reports the result is that question. Never end the turn on a passed protocol without
+it, however short the summary.
+
 From the report, briefly and in this order:
 
 1. **Result**: passed, the repair rounds and models used, how many steps, and `simulated_on`.
@@ -392,8 +396,9 @@ From the report, briefly and in this order:
 
 ### Then offer to watch it run
 
-When the summary is done, ask: "Would you like to watch it run on the live PyLabRobot simulator?" If yes, start the
-viewer in the background (the Bash tool's `run_in_background`):
+When the summary is done, ask: "Would you like to watch it run on the live PyLabRobot simulator?" (with the
+AskUserQuestion tool when there is one: "Yes, open the replay" first, then "Not now"). Ask it even when the summary
+raised questions: the replay helps answer them. If yes, start the viewer in the background (the Bash tool's `run_in_background`):
 
 ```bash
 precheck view <files.ir>

@@ -204,6 +204,8 @@ def hand_off(report):
         print(f"Model cost: ${cost['total']:.3f} (requirements and drafting ${cost.get('drafting', 0):.3f}, "
               f"repairs ${cost.get('repairs', 0):.3f})")
     print(f"Report (review, suggestions, files): {WORK / report['files']['report']}")
+    print(f"Watch it run in PyLabRobot's 3D viewer (a replay page; nothing is sent to a robot): "
+          f"precheck view {report['files']['ir']}")
 
 
 def _source(args, protocol_file):
