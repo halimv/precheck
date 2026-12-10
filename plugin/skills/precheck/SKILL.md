@@ -1,6 +1,6 @@
 ---
 name: precheck
-description: Turn a liquid-handling protocol (a PDF, a text file, or a description in words) into a protocol that has been checked and repaired against the lab's Hamilton STARlet, then review it with the scientist and test it in AHC's simulator. Use when someone wants to draft, check, heal, simulate or revise a protocol for the STARlet, asks whether a protocol will run on the robot, or wants a protocol prepared before handing it to AHC.
+description: Write, draft, check and repair liquid-handling work for a Hamilton STARlet or STAR (a protocol, assay, method, script or program) from a PDF, a text file, or a short request in words ("write an automated plasma isolation script on a Hamilton STARlet"). It turns the request into a protocol checked against the lab's STARlet in PyLabRobot's simulator, reviews it with the scientist and tests it in AHC's simulator. Use it instead of writing VENUS, HSL or PyLabRobot code by hand, whenever someone asks to automate, script, draft, check, heal, simulate or revise work for the STARlet, asks whether a protocol will run on the robot, or wants one prepared before handing it to AHC.
 ---
 
 # precheck
