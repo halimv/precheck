@@ -6,13 +6,33 @@ created. Installing the plugin can't do the folder part, because a working folde
 chooses; the first setup in that folder does it, and every run also creates whatever it needs on the way.
 """
 
+import os
 import shutil
+import webbrowser
 from pathlib import Path
-from typing import List, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from pipeline import paths
 
 FOLDERS = (paths.HEALED, paths.DRAFTS, paths.DECKS, paths.BUILD, paths.WORK / "runs")
+# The scientist's guide (a page with diagrams): the pieces, the three simulation targets, how a run goes, what goes in
+# and comes out, first-time setup, common questions. Opened by the first setup in a working folder.
+GUIDE_URL = "https://claude.ai/artifact/LTPQ9hQtK1jgQPndnrNRgB"
+GUIDE_MARKER = "guide_opened"  # in build/: the guide was opened for this folder once
+
+
+def open_guide_once(opener: Callable[[str], bool] = webbrowser.open) -> Optional[str]:
+    """Open the scientist's guide in the browser the first time a working folder is set up, and never again for that
+    folder. Not when PRECHECK_NO_GUIDE is set. Returns what to tell the person, or None when it was not opened."""
+    marker = paths.BUILD / GUIDE_MARKER
+    if os.environ.get("PRECHECK_NO_GUIDE") or marker.exists() or not paths.BUILD.is_dir():
+        return None
+    try:
+        opened = opener(GUIDE_URL)
+    except Exception:  # noqa: BLE001  no browser: the link is still printed
+        opened = False
+    marker.write_text(GUIDE_URL + "\n")
+    return (f"{'Opened' if opened else 'Open'} the scientist's guide (first setup in this folder): {GUIDE_URL}")
 
 
 def checks() -> List[Tuple[str, bool, str]]:

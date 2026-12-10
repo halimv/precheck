@@ -221,6 +221,9 @@ def main():
         sys.exit(tool_main(sys.argv[2:]))
     if sys.argv[1:2] == ["watch"]:  # follow a run's events as they happen (pipeline/events.py)
         sys.exit(events.main(sys.argv[2:]))
+    if sys.argv[1:2] == ["view"]:  # the viewer: replay a passed protocol in PyLabRobot's 3D viewer (pipeline/viewer_app.py)
+        from pipeline.viewer_app import main as view_main
+        sys.exit(view_main(sys.argv[2:]))
     if sys.argv[1:2] == ["mcp"]:  # the same tools as an MCP server on stdio (pipeline/mcp_server.py, .mcp.json)
         from pipeline.mcp_server import serve
         sys.exit(serve())
@@ -235,6 +238,9 @@ def main():
         else:
             results = workfolder.setup()
         print(workfolder.report(results))
+        guide = workfolder.open_guide_once()
+        if guide:
+            print("\n" + guide)
         return
     parser = argparse.ArgumentParser(description="Precheck: protocol text -> a protocol checked against the real instrument")
     source = parser.add_mutually_exclusive_group(required=True)
@@ -251,10 +257,11 @@ def main():
                        help="The instrument file: it names the firmware configuration, VENUS's deck template and the "
                             "layout of the deck now (default config/instrument/starlet_F553.json)")
     truth.add_argument("--labware", default=None, help="VENUS's Labware folder (default config/Labware)")
-    truth.add_argument("--target", choices=list(TARGETS), default=DEFAULT_TARGET,
+    truth.add_argument("--target", choices=list(TARGETS), default=None,
                        help="plr (default): PreCheck alone, on an empty STAR deck with any labware PyLabRobot has a model "
                             "of and the devices it simulates (heater-shaker), not limited by AHC; ahc: only what AHC "
-                            "accepts, written only when AHC would load it; lab: this lab's VENUS labware on its STARlet")
+                            "accepts, written only when AHC would load it; lab: this lab's VENUS labware on its STARlet. "
+                            "With --labware-plan, the plan's target")
     truth.add_argument("--deck", default=None,
                        help="Deck to draft on: a VENUS .lay or a deck config (default: the instrument's layout)")
     parser.add_argument("--claude-model", default=None, help="Model for the Claude CLI draft and revisions (default: the CLI's)")
@@ -265,6 +272,10 @@ def main():
                         help="The scientist's answers to the questions asked before drafting: a JSON list of "
                              "{\"question\", \"answer\"} (their words). The drafter follows them, and each is recorded "
                              "as a decision they approved")
+    parser.add_argument("--labware-plan", default=None, metavar="FILE",
+                        help="The labware the scientist agreed to before drafting (the labware_plan tool, then their "
+                             "decisions): {\"target\", \"items\": [{\"name\", \"kind\", \"type\", \"named\", "
+                             "\"approved\"}]}. The draft uses exactly those types, and its target is the plan's")
     parser.add_argument("--practices", default=None, metavar="IDS",
                         help="The automation practices the scientist chose to follow, by id, comma-separated (see "
                              "`precheck tool practices`). The drafter follows them; the report says whether it did")
@@ -293,6 +304,20 @@ def main():
     parser.add_argument("--visualize", action="store_true",
                         help="With --yes or --protocol: replay the passing protocol in the 3D viewer and keep it open")
     args = parser.parse_args()
+    chosen_labware = None
+    if args.labware_plan:
+        from pipeline import labware_plan
+        try:
+            chosen_labware = labware_plan.load(args.labware_plan)
+        except labware_plan.LabwarePlanError as e:
+            sys.exit(f"[labware plan] {e}")
+        if args.target and args.target != chosen_labware["target"]:
+            sys.exit(f"[labware plan] {args.labware_plan} was made for --target {chosen_labware['target']}, not "
+                     f"{args.target}: its labware is from that target's catalog")
+        if args.to_ahc:
+            sys.exit("[labware plan] --to-ahc moves a protocol onto AHC's own labware; leave out --labware-plan")
+        args.target = chosen_labware["target"]
+    args.target = args.target or DEFAULT_TARGET
     import datetime
     import os
     log = Path(args.events) if args.events else paths.BUILD / "events" / f"{datetime.datetime.now():%Y%m%d-%H%M%S}.jsonl"
@@ -319,7 +344,7 @@ def main():
             revising = json.loads(Path(revised_file).read_text()) if revised_file else None
             # the deck its needs resolve against; moving to AHC revises onto the AHC deck, whatever it was built on
             base_deck = (starting_deck(deck_file, "ahc", revising, keep_target=False) if args.to_ahc
-                         else starting_deck(deck_file, args.target, revising))
+                         else starting_deck(deck_file, args.target, revising, keep_target=chosen_labware is None))
             print(f"Ground truth: instrument {instrument_module.DEFAULT_INSTRUMENT}, " + {
                 "plr": "an empty STAR deck, labware and devices from PyLabRobot's catalog (PreCheck alone)",
                 "ahc": "an empty STAR deck, only the labware AHC's STARlet accepts (AHC mode)"}.get(
@@ -328,7 +353,8 @@ def main():
                 previous_file = Path(revised_file)
                 previous, previous_name = revising, previous_file.name
                 note = TO_AHC if args.to_ahc else read_source(args.revise[1])["text"]
-                d = revise_draft(previous, previous_file.stem, note, base_deck, deck_file, args)
+                d = revise_draft(previous, previous_file.stem, note, base_deck, deck_file, args,
+                                 labware=False if args.to_ahc else chosen_labware)
             else:
                 banner("Stage 0: drafting the IR with the Claude CLI, then building its deck from the labware library")
                 briefing = load_briefing(args.answers) if args.answers else None
@@ -340,8 +366,13 @@ def main():
                 if adopted:
                     print(f"Practices to follow: {', '.join(a['title'] for a in adopted)}")
                     events.emit("practices", adopted=[a["title"] for a in adopted])
+                if chosen_labware:
+                    print(f"Labware the scientist chose ({args.labware_plan}): " + ", ".join(
+                        f"{i['name']} = {i['type']}" for i in chosen_labware["items"]))
+                    events.emit("labware_plan", target=chosen_labware["target"],
+                                items=[{k: i.get(k) for k in ("name", "type", "named")} for i in chosen_labware["items"]])
                 d = draft(args.input, base_deck, deck_file=deck_file, model=args.claude_model, briefing=briefing,
-                          adopted=adopted)
+                          adopted=adopted, labware=chosen_labware)
                 report_draft(d)
             spent["drafting"] += d.cost_usd
             protocol, protocol_file = d.protocol, d.path
@@ -456,13 +487,13 @@ def main():
             print("Viewer closed.")
 
 
-def revise_draft(current, current_stem, note, base_deck, deck_file, args):
+def revise_draft(current, current_stem, note, base_deck, deck_file, args, labware=None):
     """Have Claude change `current` as `note` asks; the revision is the next version (<name>_r2, _r3, ...)."""
     banner(f"Stage 0: revising {current_stem} with the Claude CLI")
     print(f"Change requested: {note}\n")
     stem = next_stem(current_stem)  # never overwrites an earlier version
     d = revise(current, note, base_deck, current_name=f"{current_stem}.json", deck_file=deck_file,
-               model=args.claude_model, stem=stem)
+               model=args.claude_model, stem=stem, labware=labware)
     report_draft(d)
     return d
 

@@ -109,6 +109,10 @@ def lines(ev: Dict[str, Any]) -> List[str]:
             [f"{b.get('question')} -> {b.get('answer')}" for b in ev.get("answers") or []], n=20, width=200)
     if k == "practices":
         return [f"Practices to follow: {len(ev.get('adopted') or [])}"] + _bullets(ev.get("adopted") or [])
+    if k == "labware_plan":
+        return [f"Labware the scientist chose (target {ev.get('target')}): {len(ev.get('items') or [])}"] + _bullets(
+            [f"{i.get('name')} = {i.get('type')}" + (f" (for {i['named']})" if i.get("named") else "")
+             for i in ev.get("items") or []])
     if k == "requirements_rejected":
         return [f"REJECTED requirements, attempt {ev.get('attempt')}: sent back to the reader"] + _bullets(ev.get("errors") or [])
     if k == "draft_rejected":

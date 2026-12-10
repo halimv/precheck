@@ -7,8 +7,24 @@ PyLabRobot script, an AHC layout, and a summary that lists what needs a person's
 
 precheck ships as a Claude Code plugin. It also runs from the command line.
 
+## How the parts fit together
+
+```mermaid
+flowchart LR
+  you["You, in Claude Code"] --> wf["Working folder<br/>healed/, drafts/, decks/"]
+  plugin["PreCheck plugin<br/>checks and repairs"] -->|writes| wf
+  plugin -->|reads| settings["~/.config/precheck/config.json"]
+  settings -->|points to| venus["VENUS labware library"]
+  plugin -->|reads| cfg["plugin/config/<br/>instrument and AHC files"]
+  plugin -->|finished protocol| ahc["AHC plugin<br/>drives the robot"]
+```
+
+Your results go only to the working folder, the folder Claude Code was started in. The plugin reads the lab's files but
+never changes them. A protocol reaches the robot only after you hand it to AHC and approve it there.
+
 ## Contents
 
+- [How the parts fit together](#how-the-parts-fit-together)
 - [Download and install](#download-and-install)
 - [Quick start](#quick-start)
 - [How a run works](#how-a-run-works)
@@ -92,13 +108,28 @@ is not in the repository; give the path once with `precheck --setup --labware <p
 want the results:
 
 ```bash
-precheck --setup                       # checks the requirements and makes this folder's working folders
+precheck --setup                       # checks the requirements and makes this folder's working folders;
+                                       # the first time in a folder it opens the scientist's guide (PRECHECK_NO_GUIDE=1: not)
 precheck "protocol.txt" --yes          # or a PDF, or the protocol text in quotes
 ```
 
 `precheck` is the launcher in `plugin/bin/precheck`. From Claude Code, the plugin's skill runs the same commands.
 
 ## How a run works
+
+```mermaid
+flowchart LR
+  in["Input<br/>PDF, text or description"] --> q["Questions<br/>volumes, containers, settings"]
+  q --> d["Draft<br/>steps, volumes, labware"]
+  d --> place["Place on a STAR deck"]
+  place --> c{"Simulator check"}
+  c -->|passes| h["healed/<br/>protocol, script, summary"]
+  c -->|fails| r["Repair<br/>up to 5 rounds per model"]
+  r --> c
+  h --> ahc["Optional: AHC simulator, then the robot"]
+```
+
+The steps below describe the same flow in more detail.
 
 1. **Draft.** Claude (through the Claude CLI) writes the protocol as a structured plan: the steps, the volumes, the
    starting liquids, and the labware it needs by role ("diluent", "culture", "tips"). Every assumption it makes is
@@ -179,6 +210,12 @@ The review list has two severities:
 
 ## The check: simulator and repair
 
+**What the check catches.** The check runs the protocol on PyLabRobot's ChatterBox backend, a model of the STARlet
+configured from the instrument's firmware report, and tests it step by step. It catches missing labware, tip and volume
+errors, and wells that would end with the wrong contents. It is software only and moves nothing. That same simulation
+is what produces `healed/`: a protocol passes only if it passes here. The generated script runs the same ChatterBox
+simulation when you rehearse it (`--backend chatterbox`, the default). `--backend star` is the robot.
+
 **The simulator** is PyLabRobot's STAR device (`pylabrobot.hamilton.star`) configured from the instrument's firmware
 report. It is the same model AHC runs. Two rules are set by hand, from measurements on the instrument:
 
@@ -239,8 +276,20 @@ precheck protocol.txt --yes                        # draft, check and repair a p
 precheck protocol.txt                              # the same, then review and watch in the 3D viewer
 precheck --protocol healed/name.json --heal        # repair an existing protocol
 precheck --protocol healed/name.json --visualize   # watch the passing protocol in PyLabRobot's 3D viewer
+precheck view healed/name.json                     # the viewer page: replay only, steps highlighted as they run
+precheck tool deck_preview '{}'                    # the lab's deck as a PNG drawing (build/previews/)
+precheck tool deck_preview '{"protocol": "healed/name.json"}'  # its deck: a 3D viewer picture and the drawing
 precheck --revise healed/name.json "use 3 rows"    # a change in words, checked and saved as name_r2
+precheck tool labware_plan '{"items": [{"name": "blood", "kind": "tube", "named": "Streck BCT 10 mL"}]}'
+                                                   # before drafting: that tube in the lab and in PyLabRobot
+precheck protocol.txt --yes --labware-plan briefs/trial.labware.json   # draft with the labware agreed
 ```
+
+A labware plan is what the scientist agreed to before drafting: `{"target", "items": [{"name", "kind", "type",
+"named", "approved"}]}`, each item with their words. The draft uses exactly those types (a substitute only when they
+agreed to it), its target is the plan's (the lab's deck when every item is in the lab, else PreCheck alone), and each
+choice is recorded as their decision, bound to the type. Containers the drafter adds that nobody chose are listed in
+the draft's assumptions.
 
 Useful options: `--model <name>` runs one model only (the default is the Haiku, Sonnet, Opus ladder); `--healer
 ollama` uses a local model; `--max-rounds N`; `--instrument`, `--labware` and `--deck` for other ground truth;
@@ -320,9 +369,13 @@ Code in `plugin/pipeline/`:
 | `stage2_compiler.py` | Plan to PyLabRobot code, and the standalone script |
 | `stage3_simulator.py`, `pipetting.py`, `instrument.py` | The simulator on the STAR device |
 | `stage4_visualizer.py` | The 3D replay |
+| `labware_plan.py` | Labware before drafting: what the lab and PyLabRobot have for each container, named or substitute, the target that follows; the agreed plan held through drafting and revisions |
+| `labware_sketch.py` | Labware drawn from the model the simulator uses (in place of photos): from above, a cut through one well or tube with its depth and bottom shape (the model's, or marked unknown), a carrier's positions |
+| `viewer_app.py` | `precheck view`: the app cut down to the replay of a passed protocol |
+| `deck_view.py`, `deck_preview.py` | The deck as the scientist reviews it; its pictures for the chat (SVG to PNG with qlmanage, the 3D viewer in headless Chrome) |
 | `self_heal.py`, `diagnostics.py`, `proposals.py` | Repair, diagnostics, knowledge |
 | `design_review.py`, `summary.py`, `flow.py` | Review, summaries, writing a passing protocol |
-| `workfolder.py` | `--setup` |
+| `workfolder.py` | `--setup`, and opening the scientist's guide on a folder's first setup |
 | `ahc_export.py`, `venus_layout.py`, `venus_labware.py`, `library_view.py` | AHC layout, VENUS import, the library |
 | `stage5_executor.py`, `remote.py`, `setup_guide.py` | Execution on the STARlet and the Pi |
 

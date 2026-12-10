@@ -1,7 +1,7 @@
 // The deck and the output plate, drawn for the Check page (app.js) and the Execute page (execute.js).
 // deckView(view): every carrier on its rails and the labware in its sites, seen from the front (the rear-most site at
-// the top). Red: a potential problem with it. Yellow: a drafting assumption is about it. Hover for a photo of that
-// kind of labware, what it holds and why it is marked; click to keep the card open (for its links).
+// the top). Red: a potential problem with it. Yellow: a drafting assumption is about it. Hover for a sketch of it, drawn
+// from the model the simulator uses, what it holds and why it is marked; click to keep the card open (for its links).
 // outputView(outputs, series): what the protocol's output plate or tubes end up holding, well by well.
 // el, fmt and info come from common.js. All text goes through textContent.
 
@@ -39,18 +39,22 @@ function place(card, target) {
   card.style.top = `${y}px`;
 }
 
-function photoBlock(image) {
-  if (!image) return null;
-  const box = el("figure", { class: "hc-photo" });
-  if (image.src) {
-    const img = el("img", { src: image.src, alt: image.caption || image.name || "", loading: "lazy", referrerpolicy: "no-referrer" });
-    img.addEventListener("error", () => img.replaceWith(el("div", { class: "hc-nophoto", text: "Photo unavailable offline" })));
-    box.append(img);
+function sketchBlock(sketch, product) {
+  // The labware drawn from the model the simulator uses (pipeline/labware_sketch.py): PreCheck's own SVG, parsed as
+  // SVG (never as HTML), so it shows exactly what the run was checked against.
+  if (!sketch && !(product && product.product_page)) return null;
+  const box = el("figure", { class: "hc-sketch" });
+  if (sketch && sketch.svg) {
+    const doc = new DOMParser().parseFromString(sketch.svg, "image/svg+xml");
+    const svg = doc.documentElement;
+    if (svg && svg.nodeName === "svg") {
+      svg.setAttribute("role", "img");
+      svg.setAttribute("aria-label", (sketch.lines || []).join(". "));
+      box.append(document.importNode(svg, true));
+    }
   }
-  const cap = el("figcaption", {});
-  if (image.caption) cap.append(el("span", { text: `${image.caption} (a photo of this kind of labware). ` }));
-  if (image.page) cap.append(el("a", { href: image.page, target: "_blank", rel: "noopener", text: `${image.credit || "Source"}, ${image.license || ""}` }));
-  if (image.product_page) cap.append(" · ", el("a", { href: image.product_page, target: "_blank", rel: "noopener", text: "Product page" }));
+  const cap = el("figcaption", {}, el("span", { text: "Drawn from the model the simulator uses. " }));
+  if (product && product.product_page) cap.append(el("a", { href: product.product_page, target: "_blank", rel: "noopener", text: "Product page" }));
   box.append(cap);
   return box;
 }
@@ -67,14 +71,14 @@ function itemCard(kind, data, carrier) {
   let title, sub;
   if (kind === "carrier") {
     title = data.type;
-    sub = (data.image && data.image.name) || "Carrier";
+    sub = (data.product && data.product.name) || "Carrier";
     kv("On the deck as", data.name);
     kv("Rails", data.width > 1 ? `${data.rails}–${data.rails + data.width - 1}` : data.rails);
     kv("Positions", data.sites);
     if (data.added) kv("Before the run", "Add this carrier to the deck");
   } else {
     title = data.id;
-    sub = `${data.type || "tip waste"}${data.image && data.image.name ? ` · ${data.image.name}` : ""}`;
+    sub = `${data.type || "tip waste"}${data.product && data.product.name ? ` · ${data.product.name}` : ""}`;
     kv("Role", ROLE_LABEL[data.role] || (data.used ? "Used" : "Not used by this protocol"));
     kv("Where", carrier ? `${carrier.type}, rail ${carrier.rails}, position ${data.position} of ${carrier.sites}` : "");
     kv("Holds", data.holds);
@@ -87,7 +91,7 @@ function itemCard(kind, data, carrier) {
   const assumptions = kind === "carrier" ? data.labware.flatMap((l) => l.assumptions) : data.assumptions;
   card.replaceChildren(
     el("div", { class: "hc-head" }, el("strong", { text: title }), el("span", { class: "muted", text: sub })),
-    ...[photoBlock(data.image), el("div", { class: "hc-body" }, ...rows),
+    ...[sketchBlock(data.sketch, data.product), el("div", { class: "hc-body" }, ...rows),
       list("bad", "Potential problems", issues), list("warn", "Assumptions about it", [...new Set(assumptions)])].filter(Boolean),
   );
   return card;
@@ -159,7 +163,7 @@ function deckView(view, { usedOnly = false } = {}) {
     el("span", {}, el("i", { class: "sw s-idle" }), "Not used"),
     el("span", {}, el("i", { class: "sw added" }), "Place before the run"),
     el("span", {}, el("b", { class: "dv-badge inline", text: "OUT" }), "The protocol's output"),
-    el("span", { class: "muted", text: "Hover for a photo and details; click to keep it open." }));
+    el("span", { class: "muted", text: "Hover for a sketch and details; click to keep it open." }));
   wrap.append(deck, legend);
   if (view.general_assumptions && view.general_assumptions.length) {
     wrap.append(el("div", { class: "dv-notes warn" }, el("strong", { text: "Assumptions about the whole protocol" }),

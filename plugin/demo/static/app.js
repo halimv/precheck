@@ -266,10 +266,10 @@ function deckBlock(report) {
   if (!view) return null;
   return el("div", { class: "block" },
     el("h4", {}, "The deck", info(report.target === "ahc"
-      ? "Built in AHC mode, from the labware AHC's STARlet accepts, on an empty STAR deck. Red: a potential problem. Yellow: an assumption Claude made about it. Hover any labware or carrier for a photo and details."
+      ? "Built in AHC mode, from the labware AHC's STARlet accepts, on an empty STAR deck. Red: a potential problem. Yellow: an assumption Claude made about it. Hover any labware or carrier for a sketch from the model the simulator uses, and details."
       : report.target === "plr"
-      ? "Built for PreCheck alone from PyLabRobot's catalog and devices on an empty STAR deck. Red: a potential problem. Yellow: an assumption Claude made about it. Hover any labware or carrier for a photo and details."
-      : "Your STARlet's deck (its VENUS layout) with what this protocol adds. Red: a potential problem. Yellow: an assumption Claude made about it. Hover any labware or carrier for a photo and details.")),
+      ? "Built for PreCheck alone from PyLabRobot's catalog and devices on an empty STAR deck. Red: a potential problem. Yellow: an assumption Claude made about it. Hover any labware or carrier for a sketch from the model the simulator uses, and details."
+      : "Your STARlet's deck (its VENUS layout) with what this protocol adds. Red: a potential problem. Yellow: an assumption Claude made about it. Hover any labware or carrier for a sketch from the model the simulator uses, and details.")),
     deckView(view, { usedOnly: report.target === "lab" }));
 }
 

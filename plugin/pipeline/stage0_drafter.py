@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional, TextIO
 from pipeline import deck_builder
 from pipeline import events
 from pipeline import fidelity
+from pipeline import labware_plan as lwplan
 from pipeline import operations
 from pipeline import paths
 from pipeline import practices
@@ -109,7 +110,7 @@ keep {well_min:g} uL or more and stay below its capacity.
 plan, listing every stage's labware in order (e.g. "outputs": ["dil_1", "dil_2", "dil_3"]), so the review shows the whole \
 series and not only the last tube. In a plate the stages are its columns and nothing needs listing.
 - Use the protocol's volumes exactly; never scale them. Each sample gets what the protocol says it gets. When a \
-volume does not fit, change the hardware, not the experiment: a deep-well plate or tubes that hold it, larger tips, or \
+volume does not fit, change the hardware, not the experiment (unless the scientist's answers name the container): a deep-well plate or tubes that hold it, larger tips, or \
 several aspirate/dispense cycles that add up to it. If the robot cannot do an addition at that volume, it is a manual step \
 that says the volume.
 - A step the robot cannot do but the experiment needs between liquid-handling steps (centrifuge, vortex, \
@@ -157,7 +158,8 @@ duration_s (with speed_rpm too when the protocol rotates or shakes it, as a "sha
 2000 rpm for the protocol's time. A heater-shaker holds a plate, not a tube: when the samples are incubated, \
 shaken or vortexed, keep them in the wells of a plate that holds each sample's volume (one sample per row, a \
 deep-well plate when it must), not in single tubes, so the robot does that work; the volumes per sample stay the \
-protocol's. Say in "assumptions" what each device step stands in for. There is no \
+protocol's. If the scientist's answers keep the samples in tubes, the robot cannot incubate or shake them there: make \
+those steps manual and say so in "assumptions". Say in "assumptions" what each device step stands in for. There is no \
 centrifuge, and labware does not move between devices and carriers: a spin, and anything done to labware off the \
 deck, stays a manual step.
 """
@@ -367,7 +369,8 @@ BRIEFING_TEXT = """
 The scientist answered these questions about the protocol before you drafted it. Their answers are decisions, not \
 assumptions: follow each one, and do not list it in "assumptions" (record there only choices nobody answered). When an \
 answer changes an SOP quantity (a volume, a ratio, a count), add a "deviations" entry for it with "approved" quoting the \
-answer word for word.
+answer word for word. An answer that names a container (tubes, plates, troughs) is the container to use: keep it, even \
+where the hardware rules below would pick a plate, and say in "assumptions" only what the answers left open.
 {answers}
 """
 
@@ -413,7 +416,8 @@ def record_briefing(plan: Dict[str, Any], briefing: List[Dict[str, Any]]) -> Dic
 def build_prompt(source_text: str, base_deck: Dict[str, Any], pdf: Optional[Path] = None,
                  requirements: Optional[List[Dict[str, Any]]] = None,
                  briefing: Optional[List[Dict[str, Any]]] = None,
-                 adopted: Optional[List[Dict[str, Any]]] = None) -> str:
+                 adopted: Optional[List[Dict[str, Any]]] = None,
+                 labware: Optional[Dict[str, Any]] = None) -> str:
     devices = devices_of(base_deck)
     has_devices = bool(devices)
     actions = ACTIONS if has_devices else tuple(a for a in ACTIONS if a not in ("empty", "incubate", "shake"))  # manual stays
@@ -427,7 +431,7 @@ def build_prompt(source_text: str, base_deck: Dict[str, Any], pdf: Optional[Path
     ops = OPERATIONS_TEXT.format(catalogue=operations.prompt_text(list(allowed_operations(devices))))
     return PROMPT.format(**available(base_deck), well_min=30, actions=", ".join(actions),
                          extended=extended, operations=ops, requirements=reqs, source=source) \
-        + practices.drafting_text(adopted) + briefing_text(briefing or [])
+        + practices.drafting_text(adopted) + briefing_text(briefing or []) + lwplan.prompt_text(labware)
 
 
 def allowed_operations(devices: tuple) -> tuple:
@@ -670,10 +674,11 @@ def fidelity_errors(plan: Dict[str, Any], requirements: List[Dict[str, Any]], re
 def _ask_for_plan(prompt: str, base_deck: Dict[str, Any], model: Optional[str], out: TextIO,
                   max_attempts: int, pdf: Optional[Path] = None, name: str = "protocol",
                   requirements: Optional[List[Dict[str, Any]]] = None, revisions: List[Dict[str, Any]] = (),
-                  note: str = ""):
+                  note: str = "", labware: Optional[Dict[str, Any]] = None):
     """Send `prompt` and return (plan, resolution, replies, cost, deck_rounds). A reply that is not valid JSON or
     does not compile, that changes what the protocol requires, or whose labware needs do not all resolve to real
-    labware, is sent back to Claude, in the same CLI session, up to `max_attempts` replies in total."""
+    labware, or that leaves out or changes labware the scientist chose (`labware`, pipeline/labware_plan.py), is sent
+    back to Claude, in the same CLI session, up to `max_attempts` replies in total."""
     replies: List[str] = []
     cost, session, errors, deck_rounds = 0.0, None, [], 0
     with tempfile.TemporaryDirectory(prefix="ir_draft_") as tmp:
@@ -687,8 +692,8 @@ def _ask_for_plan(prompt: str, base_deck: Dict[str, Any], model: Optional[str], 
             session = reply["session_id"]
             resolution = None
             try:
-                plan = extract_plan(reply["text"])
-                errors = structural_errors(plan, devices_of(base_deck))
+                plan = lwplan.pin(extract_plan(reply["text"]), labware)  # the scientist's types, whatever was written
+                errors = structural_errors(plan, devices_of(base_deck)) + lwplan.errors(plan, labware)
                 if not errors and operations.is_operations_plan(plan):
                     # Operations expand on the real deck (tip sizes, the waste), so its labware is found first.
                     resolution = deck_builder.resolve(plan["labware"], base_deck, name=plan.get("protocol_name") or name)
@@ -760,11 +765,12 @@ def draft(
     stem: Optional[str] = None,
     briefing: Optional[List[Dict[str, Any]]] = None,
     adopted: Optional[List[Dict[str, Any]]] = None,
+    labware: Optional[Dict[str, Any]] = None,
 ) -> Draft:
     """Draft an IR for `source` (a PDF/text path or the protocol text), build its deck on `base_deck` (the deck on
     the STARlet, `deck_file`) from the labware library, and write both. `briefing` is the scientist's answers to the
     questions asked before drafting (load_briefing); `adopted` the automation practices they chose to follow
-    (pipeline/practices.adopt)."""
+    (pipeline/practices.adopt); `labware` the labware they agreed to (pipeline/labware_plan.load)."""
     src = read_source(source)
     if not src["text"] and not src["pdf"]:
         raise DraftError("The protocol text is empty.")
@@ -773,12 +779,13 @@ def draft(
     out.write(f"\n{len(reqs['requirements'])} requirements:\n{fidelity.prompt_lines(reqs['requirements'])}\n\n")
     events.emit("requirements", scope=reqs.get("scope"), requirements=[
         {k: r.get(k) for k in ("id", "kind", "what", "volume_ul", "quote")} for r in reqs["requirements"]])
-    prompt = build_prompt(src["text"], base_deck, src["pdf"], reqs["requirements"], briefing, adopted)
+    prompt = build_prompt(src["text"], base_deck, src["pdf"], reqs["requirements"], briefing, adopted, labware)
     answers = tuple(b["answer"] for b in briefing or [])  # an answer may approve a change to an SOP quantity
     plan, resolution, replies, cost, deck_rounds = _ask_for_plan(prompt, base_deck, model, out, max_attempts,
                                                                  src["pdf"], src["name"], reqs["requirements"],
-                                                                 note=" ".join(answers))
+                                                                 note=" ".join(answers), labware=labware)
     plan = record_briefing(normalize(plan, src, deck_file, reqs), briefing or [])
+    plan = lwplan.record(plan, labware, resolution.mapping)
     if adopted:
         plan["practices_adopted"] = adopted  # checked on the drafted protocol (pipeline/practices.assess)
     return _save(plan, resolution, replies, cost + reqs["cost_usd"], drafts_dir, decks_dir, stem or _stem(plan), deck_rounds)
@@ -802,9 +809,12 @@ def revise(
     drafts_dir: Path = DRAFTS,
     decks_dir: Path = DECKS,
     stem: Optional[str] = None,
+    labware: Optional[Dict[str, Any]] = None,
 ) -> Draft:
     """Revise a healed IR (`current`, saved as `current_name`) with the scientist's change request, build the
-    revision's deck again on `base_deck`, and write both. Earlier requests are kept in the IR's "revisions"."""
+    revision's deck again on `base_deck`, and write both. Earlier requests are kept in the IR's "revisions". The
+    labware the scientist chose before drafting stays chosen, unless `labware` (a new plan they agreed to) replaces
+    it, or `labware` is False (moving to AHC, whose labware is its own)."""
     note = note.strip()
     if not note:
         raise DraftError("The change request is empty.")
@@ -812,7 +822,7 @@ def revise(
     history = current.get("revisions", [])
     # the scientist's decisions (pipeline/signoff.py) are not the drafter's to edit: carried over below, as they are
     hidden = ("source", "revisions", "deck_config", "requirements", "requirements_scope", "signoff", "briefing",
-              "practices_adopted")
+              "practices_adopted", "labware_plan")
     plan_only = {k: v for k, v in current.items() if k not in hidden}
     by_ops = isinstance(current.get("operations"), list) and bool(current["operations"])
     if by_ops:  # the operations are the plan; the steps and their expectations are made from them again
@@ -826,8 +836,9 @@ def revise(
     requirements = current.get("requirements") or []
     briefing = current.get("briefing") or []
     adopted = current.get("practices_adopted") or []
+    chosen = None if labware is False else labware or current.get("labware_plan")
     prompt = build_prompt(source["text"] or "(Not available; work from the current plan.)", base_deck,
-                          requirements=requirements, briefing=briefing, adopted=adopted)
+                          requirements=requirements, briefing=briefing, adopted=adopted, labware=chosen)
     prompt += REVISE.format(
         current=json.dumps(plan_only, indent=1), note=note,
         history=f" Changes the scientist already asked for:{earlier}" if history else "")
@@ -836,16 +847,19 @@ def revise(
     plan, resolution, replies, cost, deck_rounds = _ask_for_plan(prompt, base_deck, model, out, max_attempts,
                                                                  name=current_name, requirements=requirements,
                                                                  revisions=history,
-                                                                 note=" ".join([note] + [b["answer"] for b in briefing]))
+                                                                 note=" ".join([note] + [b["answer"] for b in briefing]),
+                                                                 labware=chosen)
     scope = dict(current.get("requirements_scope") or {})
     kept = ({"requirements": requirements, "quotes_checked": scope.pop("quotes_checked", True), "scope": scope}
             if requirements else None)
     plan = normalize(plan, source, deck_file, kept)
     plan["revisions"] = history + [{"note": note, "from": current_name}]
     if current.get("signoff"):  # an approved value the revision changed holds it back (pipeline/flow.py)
-        plan["signoff"] = copy.deepcopy(current["signoff"])
+        plan["signoff"] = [i for i in copy.deepcopy(current["signoff"])  # labware chosen anew, or AHC's own
+                           if not (labware is not None and i.get("source") == lwplan.SOURCE)]
     if briefing:
         plan["briefing"] = copy.deepcopy(briefing)
     if adopted:
         plan["practices_adopted"] = copy.deepcopy(adopted)
+    plan = lwplan.record(plan, chosen, resolution.mapping)
     return _save(plan, resolution, replies, cost, drafts_dir, decks_dir, stem or _stem(plan), deck_rounds)

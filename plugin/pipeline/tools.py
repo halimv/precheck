@@ -66,7 +66,14 @@ def _labware_info(a):
     from pipeline.geometry import labware_info
     protocol = _load_protocol(a) if a.get("protocol") else None
     deck = _deck(a, protocol) if (a.get("deck") or protocol) else None
-    return labware_info(a["labware"], deck)
+    info = labware_info(a["labware"], deck)
+    if a.get("sketch") and info.get("kind") in ("plate", "tip_rack", "container"):
+        from pipeline import labware_sketch
+        from pipeline.geometry import _resource
+        resource, _ = _resource(a["labware"], deck)
+        drawn = labware_sketch.sketch(resource, info["kind"], a["labware"], info.get("source", ""))
+        info.update(labware_sketch.write(drawn["svg"], a["labware"], width_px=900))
+    return info
 
 
 def _fits(a):
@@ -242,6 +249,48 @@ def _practice_remove(a):
     return practices.remove(a["id"])
 
 
+def _deck_preview(a):
+    """Pictures of a deck for the chat (pipeline/deck_preview.py): the lab's deck now, or the deck a protocol needs."""
+    from pipeline.deck import INSTRUMENT_DECK, ROOT, load_deck_config
+    from pipeline.deck_preview import preview
+    from pipeline.plr_catalog import target_of
+    view = a.get("view") or "iso"
+    if a.get("protocol"):
+        path = _path(a["protocol"])
+        protocol = _load_protocol(a)
+        deck = _deck(a, protocol)
+        report_file = path.with_name(path.stem + "_report.json")
+        report = json.loads(report_file.read_text()) if report_file.exists() else None
+        to_add = [c.get("venus_type") or c.get("factory") for c in deck["carriers"] if c.get("added")]
+        target = {"plr": "PreCheck alone", "ahc": "AHC mode", "lab": "the lab's deck"}[target_of(deck)]
+        subtitle = (f"{target}; {len(deck['carriers'])} carrier(s)"
+                    + (f", {len(to_add)} to add to the deck (dashed blue)" if to_add else "") + ".")
+        return preview(deck, protocol, report, name=path.stem, title=f"The deck {path.stem} needs",
+                       subtitle=subtitle, viewer=a.get("viewer", True), view=view)
+    lay = a.get("deck") or INSTRUMENT_DECK
+    deck = load_deck_config(str(_path(lay) if a.get("deck") else ROOT / lay))
+    answer = preview(deck, name="lab", title=f"The lab's deck now ({Path(lay).name})",
+                     subtitle="The STARlet's deck as its VENUS layout has it.", viewer=bool(a.get("viewer")), view=view)
+    answer["note"] = ("A new draft for PreCheck alone (the default) or AHC mode starts from an empty STAR deck and adds the "
+                      "carriers it needs; only --target lab drafts on this deck as it is.")
+    return answer
+
+
+def _labware_plan(a):
+    """Before drafting: real labware for what the protocol needs, in the lab and in PyLabRobot (pipeline/labware_plan.py)."""
+    from pipeline import labware_plan
+    from pipeline.deck import INSTRUMENT_DECK
+    if a.get("check"):  # the plan the scientist agreed to, as --labware-plan will read it
+        return {"ok": True, **labware_plan.load(str(_path(a["check"])))}
+    lay = a.get("deck") or INSTRUMENT_DECK
+    if a.get("deck"):
+        lay = str(_path(lay))
+    found = labware_plan.find(a.get("items"), a.get("lab", True), deck_file=lay)
+    if a.get("sketches", True):
+        found.update(labware_plan.sketches(found))
+    return found
+
+
 def _schema(required: List[str], **props: Dict[str, Any]) -> Dict[str, Any]:
     return {"type": "object", "properties": props, "required": required}
 
@@ -255,7 +304,10 @@ TOOLS: Dict[str, Tool] = {t.name: t for t in [
          "at once, tip volume, a plate well's usable range, how deep a volume stands. Ask before choosing labware.",
          _schema(["labware"], labware={"type": "string", "description": "a labware ID on the deck or a PyLabRobot "
                                                                          "type name"},
-                 protocol=PROTOCOL, deck=DECK), _labware_info),
+                 protocol=PROTOCOL, deck=DECK,
+                 sketch={"type": "boolean", "description": "also draw it from its model (from above, and a cut "
+                                                           "through one well or tube with its bottom), as a PNG to "
+                                                           "open in the chat ('show')"}), _labware_info),
     Tool("fits", "Will this volume, with these channels, go into this labware (and these tips)?",
          _schema(["labware", "volume_ul"], labware={"type": "string"}, volume_ul={"type": "number"},
                  channels={"type": "integer"}, tip_volume_ul={"type": "number"}, protocol=PROTOCOL, deck=DECK), _fits),
@@ -339,6 +391,36 @@ TOOLS: Dict[str, Tool] = {t.name: t for t in [
                  source={"type": "string"}, disabled={"type": "boolean"}), _practice_add),
     Tool("practice_remove", "Remove one of this person's own practices.",
          _schema(["id"], id={"type": "string"}), _practice_remove),
+    Tool("labware_plan", "Before drafting, after the scientist said whether to use their lab's system: real labware for "
+         "each container the protocol needs, in the lab (its deck now, then its VENUS library) and in PyLabRobot's "
+         "catalog. Says whether the product the scientist named is there ('named') or only a 'substitute', and where to "
+         "draft ('target': the lab when every item is there, else PreCheck alone). Ask the scientist about every item in "
+         "'ask_about'; never choose a substitute for them. With 'check' (a labware plan file): validates it.",
+         _schema([], items={"type": "array", "description": "what the protocol needs: {name (its role, e.g. blood), "
+                                                            "kind (tube, plate, reservoir, tip_rack), named (the "
+                                                            "product in the scientist's words, e.g. 'Streck Cell-Free "
+                                                            "DNA BCT 10 mL'), min_capacity_ul, wells, tip_volume_ul, "
+                                                            "filter}",
+                                 "items": {"type": "object"}},
+                 lab={"type": "boolean", "description": "the scientist wants their lab's system and the deck picture "
+                                                        "is right or they do not know (default true); false: "
+                                                        "PyLabRobot's catalog only"},
+                 deck={"type": "string", "description": "the lab's deck (.lay) if not the instrument's"},
+                 check={"type": "string", "description": "path of a labware plan file to validate"},
+                 sketches={"type": "boolean", "description": "draw each item's choice on one sheet, from the model the "
+                                                             "simulator uses, for the chat ('show'; default true)"}),
+         _labware_plan),
+    Tool("deck_preview", "Pictures of a deck to show in the chat (open each file in 'show' with the Read tool). With no "
+         "'protocol': the lab's deck now (its VENUS layout), drawn from above with every carrier and labware labelled; "
+         "show it before a new draft. With 'protocol' (a drafted or healed IR): the deck that protocol needs, as a "
+         "picture of PyLabRobot's 3D viewer (headless Chrome) with that drawing as its key, each labware numbered and "
+         "coloured by what the protocol does with it; carriers to add are dashed. Without Chrome, only the drawing "
+         "('viewer_error' says why). Takes a few seconds.",
+         _schema([], protocol=PROTOCOL, deck=DECK,
+                 viewer={"type": "boolean", "description": "the 3D viewer's picture too (default: with a protocol)"},
+                 view={"type": "string", "enum": ["iso", "top", "front"],
+                       "description": "the viewer's angle (default iso: from the front left, above)"}),
+         _deck_preview),
 ]}
 
 

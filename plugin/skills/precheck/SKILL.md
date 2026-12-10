@@ -14,6 +14,16 @@ written as ready.
 The command is `precheck` (the launcher in this plugin's `bin/`; `precheck --root` prints the precheck folder that
 every relative path in its output is inside).
 
+## Explaining the tool to the scientist
+
+The scientist may be new to plugins and computational tools. The scientist's guide is a page with diagrams:
+https://claude.ai/artifact/LTPQ9hQtK1jgQPndnrNRgB. The first `precheck --setup` in a working folder opens it in their
+browser by itself (step 0; once per folder, and not when `PRECHECK_NO_GUIDE` is set) and prints `Opened the
+scientist's guide ...`: when it does, tell them in one line that it opened and what it is for. When they ask where
+things are, how the simulators differ, or how to give the input and output, point them to it again. Give them the part
+they need in plain words rather than the whole guide. Its sections are: the pieces and where they live, the three
+simulation targets, how a run goes, what goes in and comes out, first-time setup, and common questions.
+
 ## Your role: the scientist's automation advisor
 
 The person is often a scientist who has not automated a protocol before. Besides running precheck, advise them the way
@@ -59,17 +69,41 @@ path of their VENUS Labware folder (the one with `ML_STAR` inside), then run
 `precheck --setup --labware "<that path>"` and check the report again. If any other item is missing, tell the scientist
 what it says and stop.
 
-## 1. Ask before drafting
+## 1. Design the run with the scientist, before drafting
 
-When the scientist describes an experiment or gives a protocol file to draft from, ask what it leaves open **before**
-running precheck, instead of letting the drafter guess and listing its guesses afterwards. (Not for `--protocol`, an IR
-that is already written, nor for `--revise`, unless the change itself is ambiguous.)
+Before running precheck on a new protocol, settle with the scientist what the drafter would otherwise guess: the
+design, the open values, which system it runs on, and the labware. (Not for `--protocol`, an IR that is already
+written, nor for `--revise`, unless the change itself is ambiguous.) In this order:
 
-1. Read the input yourself first (the file, or their words). For each item below, decide whether the text settles
-   it. Ask only about what it leaves open; never ask what the text already says.
+### 1a. Start from what they gave
+
+- **A written protocol** (a file, or steps in their words): read it yourself, and go to 1b.
+- **A short or open-ended request** ("write automated plasma isolation on a STARlet"): be the automation engineer.
+  Propose a design in a few lines: what the robot does and what stays by hand, the key parameters with a suggested
+  value and a one-line reason each (sample and transfer volumes, spin speed and time, tubes or plates, tips), and what
+  automation changes or improves (for example keeping samples in a plate a heater-shaker can mix, or leaving the
+  buffy coat undisturbed with a slower aspiration above it). Use `practices` with `query` and `labware_info` rather
+  than memory where they cover it, and say when advice is general rather than from the practices. Then ask the
+  design questions in 1b. Once they are answered, write the protocol from the agreed design as plain numbered steps
+  with every volume and setting to `briefs/<trial>.protocol.md`, show it, and ask "Draft from this protocol?". Draft
+  from that file only after they accept it; it is the SOP precheck holds the plan to. Never present a value you
+  suggested as theirs or as a published protocol's: it is in the file because they agreed to it.
+
+### 1b. Ask what the protocol leaves open
+
+1. For each item below, decide whether the text (or the agreed design) settles it. Ask only about what it leaves
+   open; never ask what it already says.
 2. What to look for (the choices drafts most often had to assume):
    - **Samples**: how many; distinct samples or replicates of one; where they start (tubes, a plate, loaded before the
      run) and how much of each there is.
+   - **Containers the text names**: if it says tubes, ask whether they stay tubes or move to plates. Never convert
+     tubes to wells silently. Note the exact product when they name one (a 10 mL Streck blood tube): 1d looks for it.
+   - **Volumes the text does not give**: for each volume the run needs (sample, each reagent, final volume) that the
+     text leaves out, ask for the value before drafting. Offer a suggested value with a short reason, marked
+     recommended, so the scientist can accept it with one click or type their own.
+   - **Settings the text leaves out**: for off-deck steps (centrifuge speed, time and temperature; incubation times
+     and temperatures; wait times), ask for the value. Offer a suggested setting with a short reason, marked
+     recommended.
    - **Quantities the text states two ways or not at all**: a ratio and volumes that disagree ("1:10, i.e. 1 mL in
      10 mL" is 1:10 or 1:11), "all of the mixture", a range ("1-2 more hours"), or a vague setting ("vortex well",
      "moderate rotation", "mix thoroughly"): which value.
@@ -83,14 +117,15 @@ that is already written, nor for `--revise`, unless the change itself is ambiguo
    - **Reagents**: premixes or separate additions, kit preparation done beforehand (ethanol added to a wash buffer),
      sterility (filter tips).
    - **Output**: what the product is, and what happens to it after the run.
-   - **Where it runs** (`--target`), if they have not said: PreCheck alone, AHC mode, or the lab's own deck.
 
-   Do not ask about what precheck works out against the instrument: which labware, deck positions, tip sizes, how
-   much to load into reservoirs, or how a volume is split into trips.
-3. Ask with the AskUserQuestion tool: up to 4 questions per call, each with 2-4 concrete options drawn from the
-   text, the most literal reading of the SOP first (the scientist can always type their own answer). Mark an option
-   recommended only when the text supports it. Ask at most two rounds (8 questions): if more is open, ask the ones
-   that change the experiment most and let the drafter assume the rest. With no question dialog, ask in chat as a
+   Do not ask about what precheck works out against the instrument: deck positions, how much to load into
+   reservoirs, or how a volume is split into trips. Which system and which labware are 1c and 1d.
+3. Ask with the AskUserQuestion tool: up to 4 questions per call, each with 2-4 concrete options: drawn from the
+   text, with the most literal reading of the SOP first, or, for a value the text leaves out, a suggested value with a
+   short reason, marked recommended. The scientist can always type their own answer. Mark an option recommended only
+   when the text or a stated reason supports it. Ask at most two rounds (8 questions). Ask the ones that change the
+   experiment most first: volumes, containers, and off-deck settings before the rest. Let the drafter assume only
+   what is left, and list those assumptions. With no question dialog, ask in chat as a
    numbered list and wait for the reply.
 4. Write their answers to `briefs/<trial>.json`, a JSON list:
 
@@ -101,12 +136,70 @@ that is already written, nor for `--revise`, unless the change itself is ambiguo
 
    `answer` is the scientist's words, verbatim: the option they picked, plus any note they typed. Never write an
    answer for them, and leave out a question they chose not to answer (it stays an assumption for the drafter).
-5. Pass the file to precheck with `--answers briefs/<trial>.json` (step 2). Keep the protocol input as they gave it:
-   the answers go in the file, not into the text.
+   Pass the file with `--answers briefs/<trial>.json` (step 2). Keep the protocol input as they gave it (or the
+   protocol file they accepted in 1a): the answers go in the file, not into the text.
+
+### 1c. Their lab's system, or what the STARlet could do
+
+Ask: "Plan this for the STARlet in your lab as it is set up, or for what a STARlet can do with any labware
+PyLabRobot knows?" (options: their lab's system, recommended when they have one; any labware).
+
+- **Their lab's system**: call `deck_preview` with no arguments and open the file in its `show` with the Read tool,
+  so the picture is in the chat: the STARlet's deck now, from its VENUS layout, every carrier and labware labelled
+  and numbered, with a key. Say in a line or two what is on it. Then ask "Is this what is on your STARlet now?"
+  (Yes / No / Not sure). Yes or not sure: 1d with `lab: true`. No: ask for the layout file that is right (a VENUS
+  `.lay`, given to `deck_preview` and `labware_plan` as `deck` and to precheck as `--deck`), or go on with
+  `lab: false`.
+- **Any labware**: 1d with `lab: false`.
+
+### 1d. Find the labware, and agree it
+
+Call `labware_plan` with `items`: every container the run needs, by its role (`name`: blood, plasma, tips), `kind`
+(tube, plate, reservoir, tip_rack), `named` when the scientist named a product (their words: "Streck Cell-Free DNA
+BCT 10 mL"), and the sizes you know (`min_capacity_ul`, `wells`, `tip_volume_ul`, `filter`); and `lab` from 1c. It
+answers, for each item, what the lab has (on its deck now, or in its VENUS library) and what PyLabRobot has, whether
+the named product is there (`named`) or only a `substitute`, and a `target` with `why`:
+
+- `lab`: everything is in the lab. The draft is built on their deck, with their labware.
+- `plr` (PreCheck alone): the lab has nothing for some item (`missing_in_lab`), or they chose any labware. Say so
+  plainly: the draft uses PyLabRobot's catalog to show what the same STARlet could do, and is not their deck.
+
+- `plr` with `alternative: "lab"`: the lab has only stand-ins for something the scientist named, and PyLabRobot has
+  the product itself. Ask which they want: PreCheck alone with the named product, or their deck with the stand-in
+  (then the stand-in is a substitute they must agree to, and the plan file's target is `lab`).
+
+So the simulator follows the labware there is. Open the picture in its `show` with the Read tool: every item's labware
+for the target, drawn from the model the simulator would use (from above, and a cut through one well or tube with
+its depth and bottom), each marked as the product they named, a stand-in for it, or chosen by size. A bottom the model
+does not have is drawn dashed and called unknown: say so when it matters (a pellet, a buffy coat), rather than
+assuming one. Then show a short table: item, what they named, the labware for the target, named or substitute, and
+where it is (on the deck now, in the library, PyLabRobot). Then ask about every item
+in `ask_about` with AskUserQuestion: the options are the item's `options` (the first one recommended only when it is
+the named product), and they can type another. **A substitute is never chosen for them**: a 14 mL round-bottom tube is
+not a 10 mL Streck tube until they say it may stand in for it. One answer may cover several items ("yes, use these").
+
+Write what they agreed to `briefs/<trial>.labware.json`:
+
+```json
+{"target": "plr",
+ "items": [{"name": "blood", "kind": "tube", "type": "cor_falcon_tube_15mL_Vb",
+            "named": "Streck Cell-Free DNA BCT 10 mL", "approved": "Yes, the 15 mL Falcon can stand in for the Streck"}]}
+```
+
+`type` exactly as `labware_plan` gave it; `approved` the scientist's words, verbatim, never yours. Check the file
+with `labware_plan` and `check: "briefs/<trial>.labware.json"`, and pass it with `--labware-plan` (step 2). The
+target comes from the file: leave `--target` out. precheck then holds the draft to it: the drafter must use those
+names and kinds, the deck builder places exactly those types, a draft that renames or drops one goes back to the
+drafter, and each choice is recorded as the scientist's decision bound to the type, so no repair or revision swaps
+it. Other containers the drafter adds are listed in the draft's assumptions as `Labware chosen by PreCheck, not by
+the scientist: ...`, for step 3.
+
+### 1e. What the answers become
 
 precheck gives the answers to the drafter as decisions to follow, records each as one the scientist approved in
 their own words (`signoff.approved`, source "asked before drafting"; no repair may undo them), and accepts an answer
-as their approval for changing an SOP quantity. The drafter then lists as assumptions only what nobody answered.
+as their approval for changing an SOP quantity. The labware they agreed to in 1d is held the same way (source
+"labware chosen before drafting"). The drafter then lists as assumptions only what nobody answered.
 
 ### Then offer the most relevant practices
 
@@ -130,10 +223,11 @@ background and stream its progress to them as it happens.
 
    ```bash
    precheck "<path to a PDF or text file, or the protocol text itself>" --yes --events build/events/<trial>.jsonl \
-     --answers briefs/<trial>.json --practices <the ids they picked>
+     --answers briefs/<trial>.json --labware-plan briefs/<trial>.labware.json --practices <the ids they picked>
    ```
 
-   (Leave out `--answers` when nothing was asked, and `--practices` when none was picked.)
+   (Leave out `--answers` when nothing was asked, `--labware-plan` when no labware was agreed, and `--practices`
+   when none was picked.)
 
    `--revise`, `--to-ahc` and `--protocol <ir> --heal` take `--events` the same way.
 2. Follow it right away with the Monitor tool (`timeout_ms` 1800000, description "precheck <trial>"):
@@ -167,7 +261,8 @@ background and stream its progress to them as it happens.
 - Ground truth defaults to the lab's files in `config/`. Only when the scientist names others:
   `--instrument <file>`, `--labware <VENUS Labware folder>`, `--deck <.lay>`.
 - `--model <name>` runs one model only; `--healer ollama` uses a local model.
-- **Where it runs** (`--target`), chosen by what the scientist wants next:
+- **Where it runs** (`--target`): with `--labware-plan`, the plan's target (1d), and `--target` is left out.
+  Otherwise, chosen by what the scientist wants next:
   - `plr` (the default): **PreCheck alone**. Any labware PyLabRobot has a model of, and the devices PyLabRobot
     simulates on the STAR's deck (a Hamilton Heater Shaker incubates, heats, shakes and vortexes a plate, so those
     steps run on the robot instead of by hand). Not limited by AHC. Use it unless the scientist asks for AHC.
@@ -206,8 +301,13 @@ instead of reasoning about labware or volumes from memory:
 
 | Question | Tool |
 |---|---|
-| What is this labware: capacity, how many channels fit, tip volume, how deep a volume stands? | `labware_info` |
+| What is this labware: capacity, how many channels fit, tip volume, how deep a volume stands? (`sketch: true` also draws it from its model, to open in the chat) | `labware_info` |
 | Will this volume, with these channels, go in there? | `fits` |
+
+A labware name that nothing knows does not fail: `labware_info` and `fits` return `found: false` with `suggestions`
+(the closest real type names, such as `Eppendorf_DNA_LoBind_1_5ml_Vb` for "Eppendorf 1.5 mL tube"). Use a suggested
+name exactly as written if it is the labware meant. If none fits, ask the scientist which labware the lab uses (its
+VENUS library name) instead of guessing a name.
 | What will go wrong in this plan, before simulating it? | `fit_check` |
 | Every failure in a plan (not just the first), with diagnostics | `simulate` |
 | What was on the deck after step N (volumes and contents by reagent)? | `state_at` |
@@ -219,6 +319,8 @@ instead of reasoning about labware or volumes from memory:
 | The AHC calls that run a healed protocol, in order, ending with the final volume check | `ahc_handoff` |
 | Which practices to offer before drafting (`text`), how a drafted protocol stands against them (`protocol`), the hand-off advice (`general`), or a topic (`query`) | `practices` |
 | Save (or turn off) one of this person's own practices, privately | `practice_add`, `practice_remove` |
+| Pictures of the lab's deck (no arguments) or of the deck a protocol needs (`protocol`), to open in the chat | `deck_preview` |
+| Before drafting: real labware for each container, in the lab and in PyLabRobot, named or substitute, and the target; or check a labware plan file | `labware_plan` |
 
 The drafter writes plans as these operations when it can, so a drafted protocol usually carries `operations` and
 `expectations` already; the full check (`precheck "<protocol>" --yes`) still runs in the shell, since it takes
@@ -252,8 +354,10 @@ From the report, briefly and in this order:
    For a table that runs from each SOP sentence to the script lines that carry it out, run
    `precheck tool trace '{"protocol": "<files.ir>", "format": "markdown"}'` and show it.
 3. **Assumptions** (`review.assumptions`): every one. These are choices the drafter made that neither the text nor
-   the scientist's answers in step 1 settled (number of samples, which container). Their answers are in
-   `signoff.approved` (source "asked before drafting"): list them briefly, so they can see each was followed. To make them decisions the scientist signs off, run
+   the scientist's answers in step 1 settled (number of samples, which container). Go through each one that starts
+   `Labware chosen by PreCheck, not by the scientist:` first: a container they did not pick, which may not be the one
+   they use. Their answers are in `signoff.approved` (source "asked before drafting", and "labware chosen before
+   drafting" for the labware they agreed to): list them briefly, so they can see each was followed. To make them decisions the scientist signs off, run
    `signoff_from_assumptions` on `<files.ir>` and go through `signoff.open` with them; `signoff.approved` lists what
    they already decided.
    **Outcomes** (`outcomes`): the expectations checked against what each well holds at the end, with any that
@@ -261,7 +365,11 @@ From the report, briefly and in this order:
 4. **Design parameters**: a table from `review.wells` (plate, column, final volume, contents with each dilution) and
    one from `review.reagents` (load, drawn, left over, capacity). Mention any `flags`.
 5. **Labware and deck** (`review.labware`): what was chosen and where it sits, and anything the operator has to place
-   before the run.
+   before the run. Show it as pictures: call `deck_preview` with `protocol` `<files.ir>` and open each file in its
+   `show` with the Read tool, in order: PyLabRobot's 3D viewer showing the deck the protocol needs (the instrument's
+   enclosure and arm left out so the carriers can be seen), then the drawing that is its key (each labware numbered,
+   green when the protocol uses it, yellow when an assumption is about it, red when there is a problem to check;
+   carriers to add to the deck dashed blue). If it has a `viewer_error`, only the drawing was made: say why in a line.
 6. **Manual steps** (`manual_steps`): the steps the operator does by hand because the robot cannot (centrifuge,
    vortex, incubate off deck), each with its instruction, labware, time and the wells it empties. Ask the scientist
    to check each instruction: the robot waits for it during the run, so it must be exact.
@@ -282,11 +390,20 @@ From the report, briefly and in this order:
    (`differs_from_venus`).
 10. **Cost** (`cost_usd`): what the models were paid for this protocol (requirements and drafting, repairs).
 
-To let them watch the assay in PyLabRobot's 3D viewer, run it in the background and give them the address it prints:
+### Then offer to watch it run
+
+When the summary is done, ask: "Would you like to watch it run on the live PyLabRobot simulator?" If yes, start the
+viewer in the background (the Bash tool's `run_in_background`):
 
 ```bash
-precheck --protocol <files.ir> --visualize
+precheck view <files.ir>
 ```
+
+It checks that the protocol still passes the simulator, opens a page in their browser and prints its address
+(`Replay of <name>: http://127.0.0.1:<port>/`): give them the address too. The page is PreCheck's app cut down to the
+replay: PyLabRobot's 3D viewer of the STAR beside the list of steps, the step being replayed highlighted, a pace
+setting and a Replay button. Nothing else is on it, and nothing is sent to a robot. Stop the background command when
+they are done or when another one is started.
 
 ## 4. Test it in AHC's simulator
 

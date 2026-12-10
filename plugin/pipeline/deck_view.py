@@ -3,8 +3,8 @@
 `deck_view` is what the Check and Execute pages draw. Each labware says its role in the protocol (tips, a source
 loaded before the run, the output, an intermediate, waste), what it holds, the drafting assumptions that are about it
 (drawn yellow) and the potential problems found with it (drawn red: liquid too shallow for a tip, a well over its fill
-limit, labware AHC cannot load), and a photo of that kind of labware with a link to the product
-(config/labware_images.json). Assumptions that name no labware are listed under the deck.
+limit, labware AHC cannot load), and a sketch of it drawn from the model the simulator uses (pipeline/labware_sketch.py),
+with its plain name and a link to the product where one is known (config/labware_products.json). Assumptions that name no labware are listed under the deck.
 
 Matching an assumption or a problem to labware is by text: the labware's ID ("spin_column_rack" also matches "spin
 column"), the reagent it holds ("Proteinase K"), or its type. It is a reading aid, not a check.
@@ -13,7 +13,6 @@ column"), the reagent it holds ("Proteinase K"), or its type. It is a reading ai
 import functools
 import json
 import re
-import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -26,25 +25,41 @@ SKIP_AREAS = {"deck", "run", "fidelity", "manual", "drafting", "repair"}  # "mus
 
 
 @functools.lru_cache(maxsize=1)
-def _images(root: str) -> Dict[str, Any]:
-    path = Path(root) / "config" / "labware_images.json"
-    return json.loads(path.read_text()) if path.exists() else {"rules": [], "photos": {}}
+def _products(root: str) -> Dict[str, Any]:
+    path = Path(root) / "config" / "labware_products.json"
+    return json.loads(path.read_text()) if path.exists() else {"rules": []}
 
 
-def image_for(type_name: Optional[str], kind: str, root: Path = ROOT) -> Optional[Dict[str, Any]]:
-    """A photo of this kind of labware (Wikimedia Commons, linked) and the product's page where one is known."""
-    cfg = _images(str(root))
-    for rule in cfg.get("rules", []):
+def product_for(type_name: Optional[str], kind: str, root: Path = ROOT) -> Optional[Dict[str, Any]]:
+    """What the labware is in plain words, and the product's page where one is known (config/labware_products.json)."""
+    for rule in _products(str(root)).get("rules", []):
         if rule.get("kind") and rule["kind"] != kind:
             continue
         if re.search(rule["match"], type_name or "", re.IGNORECASE):
-            photo = cfg["photos"].get(rule.get("photo"), {})
-            file = urllib.parse.quote(photo.get("file", ""))
-            return {"name": rule.get("name"), "product_page": rule.get("product_page"),
-                    "src": cfg["commons"].format(file=file) if photo else None,
-                    "page": cfg["commons_page"].format(file=file) if photo else None,
-                    "caption": photo.get("caption"), "license": photo.get("license"), "credit": photo.get("credit")}
+            return {"name": rule.get("name"), "product_page": rule.get("product_page")}
     return None
+
+
+def _sketch(resource: Any, kind: str, title: str) -> Optional[Dict[str, Any]]:
+    """The labware drawn from its model (pipeline/labware_sketch.py); None for the waste, or if it cannot be drawn."""
+    from pipeline import labware_sketch
+    if resource is None or kind not in ("plate", "tip_rack", "container"):
+        return None
+    try:
+        s = labware_sketch.sketch(resource, kind, title)
+    except Exception:  # noqa: BLE001  a picture never stops the review
+        return None
+    return {"svg": s["svg"], "lines": s["lines"]}
+
+
+def _carrier_sketch(resource: Any, on_it: List[Any], title: str, tracks: int) -> Optional[Dict[str, Any]]:
+    from pipeline import labware_sketch
+    try:
+        s = labware_sketch.carrier_sketch(resource, {ls["slot"]: lid for lid, ls in on_it if "slot" in ls}, title,
+                                          tracks=tracks)
+    except Exception:  # noqa: BLE001
+        return None
+    return {"svg": s["svg"], "lines": s["lines"]}
 
 
 def _words(text: str) -> List[str]:
@@ -114,7 +129,8 @@ def deck_view(protocol: Dict[str, Any], deck_config: Dict[str, Any], report: Opt
             "loaded_ul": (protocol.get("initial_volumes_ul") or {}).get(lid),
             "assumptions": mine_a, "issues": mine_p,
             "status": "issue" if mine_p else "assumption" if mine_a else ("used" if lid in used else "idle"),
-            "image": image_for(type_name, spec["kind"], root),
+            "product": product_for(type_name, spec["kind"], root),
+            "sketch": _sketch(res.get(lid), spec["kind"], ""),  # the card names it already
         }
         if lid in final:
             o = final[lid]
@@ -143,7 +159,8 @@ def deck_view(protocol: Dict[str, Any], deck_config: Dict[str, Any], report: Opt
         carriers.append({
             "name": spec["name"], "type": type_name, "rails": spec["rails"],
             "width": max(1, round(resource.get_size_x() / RAIL_MM)), "sites": n_sites, "added": bool(spec.get("added")),
-            "issues": own_p, "status": status, "labware": items, "image": image_for(type_name, "carrier", root),
+            "issues": own_p, "status": status, "labware": items, "product": product_for(type_name, "carrier", root),
+            "sketch": _carrier_sketch(resource, on_it, "", max(1, round(resource.get_size_x() / RAIL_MM))),
         })
     trash = [lid for lid, k in kinds.items() if k == "trash"]
     return {

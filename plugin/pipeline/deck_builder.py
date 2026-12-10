@@ -12,7 +12,9 @@ Kinds: tip_rack (`tip_volume_ul`, `filter`), plate (`wells`, `min_capacity_ul` p
 2. labware from the library in a free site of a carrier that is on the deck (or that this stage added);
 3. labware from the library on a carrier from the library, placed on free rails.
 
-Within each, labware the pipeline has checked against PyLabRobot (config/venus_labware.json) comes first, then the
+A need with a "type" is labware the scientist chose before drafting (pipeline/labware_plan.py): only that type
+is placed, and a need it does not meet goes back to Claude with the instruction to keep it. Otherwise, within each,
+labware the pipeline has checked against PyLabRobot (config/venus_labware.json) comes first, then the
 smallest that is big enough. A need nothing fits comes back unresolved, with the closest options, for the drafter to
 send back to Claude.
 
@@ -396,7 +398,8 @@ def resolve(needs: Dict[str, Dict[str, Any]], base_deck: Dict[str, Any], root: P
         hit = None
         for lid, spec in deck.labware.items():
             e = deck.entry(spec)
-            if lid in base_deck["labware"] and lid not in deck.taken and spec.get("carrier") and e and fits(need, e):
+            if lid in base_deck["labware"] and lid not in deck.taken and spec.get("carrier") and e and fits(need, e) \
+                    and _is_type(need, e):
                 if hit is None or _rank(e) < _rank(hit[1]):
                     hit = (lid, e)
         if hit:
@@ -408,7 +411,15 @@ def resolve(needs: Dict[str, Dict[str, Any]], base_deck: Dict[str, Any], root: P
             ce = deck.entry(carrier)
             mapping[ir_name] = _record(e, ce, carrier, spec["slot"], len(ce["sites"]) if ce else 0, "on_deck", need, lid)
             continue
-        candidates = sorted((e for e in entries if fits(need, e)), key=_rank)
+        candidates = sorted((e for e in entries if fits(need, e) and _is_type(need, e)), key=_rank)
+        if not candidates and need.get("type"):
+            chosen = next((e for e in entries if _is_type(need, e)), None)
+            unresolved[ir_name] = (
+                f"the scientist chose {need['type']} for this; keep it. " + (
+                    f"It does not meet {_need_text(need)} (it holds {_size_text(chosen)}): change the volumes or the "
+                    "steps so they fit it (several trips, or the work split over more of them), not the labware"
+                    if chosen else "It is not in this target's catalog: the labware plan was made for another target"))
+            continue
         if not candidates:
             unresolved[ir_name] = (f"no {kind.replace('_', ' ')} in the library fits {_need_text(need)}. Closest: "
                                    + "; ".join(closest(need, entries) or ["none of that kind"])
@@ -451,6 +462,17 @@ def resolve(needs: Dict[str, Dict[str, Any]], base_deck: Dict[str, Any], root: P
 _AHC_ONLY = (". AHC mode: only the labware AHC's STARlet accepts can be placed (its tip racks, two 96-well plates and "
              "two troughs; no tubes and no devices), so change the need to one of those, and make what nothing on the "
              "robot can do a manual step")
+
+
+def _is_type(need: Dict[str, Any], entry: Dict[str, Any]) -> bool:
+    """A need with a "type" (labware the scientist chose before drafting, pipeline/labware_plan.py) takes only that."""
+    return not need.get("type") or entry["venus_type"] == need["type"]
+
+
+def _size_text(entry: Dict[str, Any]) -> str:
+    if entry["kind"] == "tip_rack":
+        return f"{entry['tip_volume_ul']:g} uL tips"
+    return f"{entry['capacity_ul']:g} uL" + (" per well" if entry["kind"] == "plate" else "")
 
 
 def _need_text(need: Dict[str, Any]) -> str:

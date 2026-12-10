@@ -10,7 +10,7 @@ import pytest
 
 from pipeline import deck_builder, plr_catalog
 from pipeline.deck import INSTRUMENT_DECK, ROOT, build_deck, load_deck_config
-from pipeline.deck_view import deck_view, image_for
+from pipeline.deck_view import deck_view, product_for
 from pipeline.design_review import review
 from pipeline.summary import review_items
 
@@ -84,13 +84,13 @@ def test_the_deck_view_marks_problems_red_assumptions_yellow_and_the_output():
     assert carrier["status"] == "issue"
 
 
-def test_every_kind_of_labware_has_a_photo_with_its_license():
+def test_every_kind_of_labware_has_a_plain_name_and_no_photo():
     for type_name, kind in [("TIP_CAR_480_A00", "carrier"), ("STF_L", "tip_rack"), ("Cos_96_PCR", "plate"),
                             ("RGT_CONT_50ml_A00", "container"), ("cor_falcon_tube_15mL_Vb", "container"),
                             ("Eppendorf_DNA_LoBind_1_5ml_Vb", "container")]:
-        image = image_for(type_name, kind)
-        assert image and image["src"].startswith("https://commons.wikimedia.org/") and image["license"]
-    assert "trough" in image_for("RGT_CONT_50ml_A00", "container")["name"].lower()  # not a 50 mL tube
+        product = product_for(type_name, kind)
+        assert product and product["name"] and set(product) == {"name", "product_page"}
+    assert "trough" in product_for("RGT_CONT_50ml_A00", "container")["name"].lower()  # not a 50 mL tube
 
 
 # --- precheck alone: PyLabRobot's catalog ---
